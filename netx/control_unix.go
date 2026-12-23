@@ -75,3 +75,8 @@ func isMessageSizeError(err error) bool {
 	// 兼容旧的或一些特殊情况
 	return errors.Is(err, syscall.EMSGSIZE)
 }
+
+// IsAddrInUseError reports whether err is a socket address-in-use bind error.
+func IsAddrInUseError(err error) bool {
+	return errors.Is(err, unix.EADDRINUSE) || errors.Is(err, syscall.EADDRINUSE)
+}

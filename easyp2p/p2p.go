@@ -1690,11 +1690,13 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		} else {
 			p2pLogf(logWriter, "P2P(UDP) connection established (RSP)!\n")
 		}
+		stopPunching()
 		buconn.Close()
+		<-writerDone
 		if isSharedUDPConn {
 			uconnBrandnew, err = newConnFromPacketConn(uconn, addrPair.Remote.String())
 		} else {
-			uconnBrandnew, err = createUDPConnFromAddr(addrPair.Local, addrPair.Remote, false, sessCtx)
+			uconnBrandnew, err = createUDPConnFromAddr(ctx, addrPair.Local, addrPair.Remote, false, sessCtx, logWriter)
 		}
 		if err != nil {
 			errFin = fmt.Errorf("error binding UDP address: %v", err)
@@ -1715,11 +1717,13 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		}
 		laddr := uconn.LocalAddr()
 		raddr := buconn.RemoteAddr()
+		stopPunching()
 		buconn.Close()
+		<-writerDone
 		if isSharedUDPConn {
 			uconnBrandnew, err = newConnFromPacketConn(uconn, raddr.String())
 		} else {
-			uconnBrandnew, err = createUDPConnFromAddr(laddr, raddr, forceRebind, sessCtx)
+			uconnBrandnew, err = createUDPConnFromAddr(ctx, laddr, raddr, forceRebind, sessCtx, logWriter)
 		}
 		if err != nil {
 			errFin = fmt.Errorf("error binding UDP address: %v", err)
@@ -1767,22 +1771,82 @@ func newConnFromPacketConn(uconn net.PacketConn, raddr string) (*netx.ConnFromPa
 	return netx.NewConnFromPacketConn(uconn, false, raddr)
 }
 
-func CreateUDPConnFromAddr(laddr, raddr net.Addr, forcelyBind bool) (net.Conn, error) {
-	return createUDPConnFromAddr(laddr, raddr, forcelyBind, nil)
+var udpRebindRetryDelays = []time.Duration{
+	20 * time.Millisecond,
+	40 * time.Millisecond,
+	60 * time.Millisecond,
+	80 * time.Millisecond,
+	100 * time.Millisecond,
 }
 
-func createUDPConnFromAddr(laddr, raddr net.Addr, forcelyBind bool, session *P2PSessionContext) (net.Conn, error) {
+func CreateUDPConnFromAddr(laddr, raddr net.Addr, forcelyBind bool) (net.Conn, error) {
+	return createUDPConnFromAddr(context.Background(), laddr, raddr, forcelyBind, nil, nil)
+}
+
+func createUDPConnFromAddr(ctx context.Context, laddr, raddr net.Addr, forcelyBind bool, session *P2PSessionContext, logWriter io.Writer) (net.Conn, error) {
+	return createUDPConnFromAddrWithDial(ctx, laddr, raddr, forcelyBind, session, logWriter, dialUDPConnFromAddr)
+}
+
+func createUDPConnFromAddrWithDial(
+	ctx context.Context,
+	laddr, raddr net.Addr,
+	forcelyBind bool,
+	session *P2PSessionContext,
+	logWriter io.Writer,
+	dial func(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, session *P2PSessionContext) (net.Conn, error),
+) (net.Conn, error) {
 	// 类型断言：必须是 *net.UDPAddr
 	la, ok1 := laddr.(*net.UDPAddr)
 	ra, ok2 := raddr.(*net.UDPAddr)
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("both laddr and raddr must be *net.UDPAddr, got %T and %T", laddr, raddr)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	conn, err := dial(la, ra, forcelyBind, false, session)
+	if err == nil || !netx.IsAddrInUseError(err) {
+		return conn, err
+	}
+
+	// Windows 等平台关闭打洞 UDP socket 后，立即重绑同一本地 IP:Port 可能短暂遇到 WSAEADDRINUSE/EADDRINUSE。
+	var waited time.Duration
+	for attempt, delay := range udpRebindRetryDelays {
+		if waitErr := netx.WaitContext(ctx, delay); waitErr != nil {
+			return nil, err
+		}
+		waited += delay
+		conn, err = dial(la, ra, forcelyBind, false, session)
+		if err == nil {
+			p2pLogf(logWriter, "  UDP rebind %s->%s succeeded after %d retry(s) (%v)\n", la, ra, attempt+1, waited)
+			return conn, nil
+		}
+		if !netx.IsAddrInUseError(err) {
+			return nil, err
+		}
+	}
+
+	if !forcelyBind {
+		reuseConn, reuseErr := dial(la, ra, false, true, session)
+		if reuseErr == nil {
+			p2pLogf(logWriter, "  UDP rebind %s->%s succeeded via SO_REUSEADDR fallback after %d retries (%v)\n", la, ra, len(udpRebindRetryDelays), waited)
+			return reuseConn, nil
+		}
+		p2pLogf(logWriter, "  UDP rebind %s->%s SO_REUSEADDR fallback failed: %v (previous: %v)\n", la, ra, reuseErr, err)
+		return nil, fmt.Errorf("%w; SO_REUSEADDR fallback failed: %w", err, reuseErr)
+	}
+	return nil, err
+}
+
+func dialUDPConnFromAddr(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, session *P2PSessionContext) (net.Conn, error) {
 	if (session != nil && session.tunnelNetwork != nil) || session.bindsLocalInterface() {
 		local := la
 		var previous func(string, string, syscall.RawConn) error
 		if forcelyBind {
 			local = &net.UDPAddr{Port: la.Port}
+			previous = netx.ControlUDP
+		} else if reuseAddr {
 			previous = netx.ControlUDP
 		}
 		d := net.Dialer{LocalAddr: local, Control: session.localControl(la, previous)}
@@ -1797,6 +1861,18 @@ func createUDPConnFromAddr(laddr, raddr net.Addr, forcelyBind bool, session *P2P
 			Control:   netx.ControlUDP,
 		}
 		return d.Dial("udp", ra.String())
+	}
+
+	if reuseAddr {
+		d := &net.Dialer{
+			LocalAddr: la,
+			Control:   netx.ControlUDP,
+		}
+		conn, err := d.Dial("udp", ra.String())
+		if err != nil {
+			return nil, fmt.Errorf("DialUDP failed: %w", err)
+		}
+		return conn, nil
 	}
 
 	// 使用 net.DialUDP 绑定本地地址并连接远程地址

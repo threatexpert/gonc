@@ -57,3 +57,8 @@ func isMessageSizeError(err error) bool {
 	}
 	return false
 }
+
+// IsAddrInUseError reports whether err is a socket address-in-use bind error.
+func IsAddrInUseError(err error) bool {
+	return errors.Is(err, windows.WSAEADDRINUSE)
+}

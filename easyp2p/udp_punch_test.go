@@ -1,8 +1,10 @@
 package easyp2p
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/threatexpert/gonc/v2/netx"
 )
 
 func TestUDPPunchReadErrorsReturnImmediatelyAndAreCounted(t *testing.T) {
@@ -497,4 +501,157 @@ func testUDPPunchRetainedSocketsClose(t *testing.T, reason string) {
 		}
 		guard.Close()
 	}
+}
+
+func TestCreateUDPConnFromAddrRetriesTransientAddrInUse(t *testing.T) {
+	holder, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	laddr := holder.LocalAddr().(*net.UDPAddr)
+
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	// Release the occupied local UDP port mid-backoff to simulate transient OS port release delay.
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		time.Sleep(45 * time.Millisecond)
+		_ = holder.Close()
+	}()
+	defer func() {
+		_ = holder.Close()
+		<-releaseDone
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var logs bytes.Buffer
+	conn, err := createUDPConnFromAddr(ctx, laddr, peer.LocalAddr(), false, nil, &logs)
+	if err != nil {
+		t.Fatalf("createUDPConnFromAddr failed after transient addr-in-use: %v", err)
+	}
+	defer conn.Close()
+
+	if !strings.Contains(logs.String(), "UDP rebind") || !strings.Contains(logs.String(), "succeeded after") {
+		t.Fatalf("expected rebind retry diagnostic log, got: %q", logs.String())
+	}
+
+	if conn.LocalAddr().String() != laddr.String() {
+		t.Fatalf("local addr = %s, want %s", conn.LocalAddr(), laddr)
+	}
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write rebound UDP conn: %v", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 16)
+	n, from, err := peer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer read failed: %v", err)
+	}
+	if string(buf[:n]) != "ping" || from.String() != laddr.String() {
+		t.Fatalf("peer got %q from %s, want %q from %s", string(buf[:n]), from, "ping", laddr)
+	}
+}
+
+func TestCreateUDPConnFromAddrStopsRetryOnContextCancel(t *testing.T) {
+	holder, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	laddr := holder.LocalAddr().(*net.UDPAddr)
+
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	conn, err := createUDPConnFromAddr(ctx, laddr, peer.LocalAddr(), false, nil, nil)
+	if conn != nil {
+		conn.Close()
+		t.Fatalf("expected bind failure on canceled context, got conn %s", conn.LocalAddr())
+	}
+	if !netx.IsAddrInUseError(err) {
+		t.Fatalf("expected addr-in-use error, got: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("canceled context still waited %v", elapsed)
+	}
+}
+
+func TestCreateUDPConnFromAddrReuseFallbackDiagnostics(t *testing.T) {
+	oldDelays := udpRebindRetryDelays
+	udpRebindRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { udpRebindRetryDelays = oldDelays })
+
+	holder, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	laddr := holder.LocalAddr().(*net.UDPAddr)
+	raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+
+	// Capture a real OS addr-in-use error so this test exercises netx.IsAddrInUseError on both Windows and Unix.
+	_, addrInUseErr := dialUDPConnFromAddr(laddr, raddr, false, false, nil)
+	if !netx.IsAddrInUseError(addrInUseErr) {
+		t.Fatalf("expected real addr-in-use error, got: %v", addrInUseErr)
+	}
+
+	t.Run("fallback_succeeds", func(t *testing.T) {
+		var logs bytes.Buffer
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		conn, err := createUDPConnFromAddrWithDial(context.Background(), laddr, raddr, false, nil, &logs,
+			func(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, session *P2PSessionContext) (net.Conn, error) {
+				if reuseAddr {
+					return c1, nil
+				}
+				return nil, addrInUseErr
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected SO_REUSEADDR fallback to succeed, got: %v", err)
+		}
+		defer conn.Close()
+		if !strings.Contains(logs.String(), "succeeded via SO_REUSEADDR fallback") {
+			t.Fatalf("missing fallback success log: %q", logs.String())
+		}
+	})
+
+	t.Run("fallback_failure_preserves_error_and_logs", func(t *testing.T) {
+		var logs bytes.Buffer
+		fallbackErr := fmt.Errorf("DialUDP failed: %w", syscall.EACCES)
+
+		conn, err := createUDPConnFromAddrWithDial(context.Background(), laddr, raddr, false, nil, &logs,
+			func(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, session *P2PSessionContext) (net.Conn, error) {
+				if reuseAddr {
+					return nil, fallbackErr
+				}
+				return nil, addrInUseErr
+			},
+		)
+		if conn != nil {
+			conn.Close()
+			t.Fatal("expected fallback failure")
+		}
+		if !netx.IsAddrInUseError(err) || !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("returned error must preserve both original and fallback errors, got: %v", err)
+		}
+		if !strings.Contains(logs.String(), "SO_REUSEADDR fallback failed") {
+			t.Fatalf("missing fallback failure log: %q", logs.String())
+		}
+	})
 }
