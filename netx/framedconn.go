@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,10 +18,10 @@ type FramedConn struct {
 	disableGracefulClose bool
 	writeMu              sync.Mutex
 	readMu               sync.Mutex
-	readBuf              []byte // 用于存储上一次Read调用未读完的帧数据，这是结构体自身拥有的缓冲区
-	readEOF              bool   // 是否收到 CloseWrite 帧
-	writeClosed          bool   // 是否已发送过 CloseWrite
-	writeCloseTime       time.Time
+	readBuf              []byte                    // 用于存储上一次Read调用未读完的帧数据，这是结构体自身拥有的缓冲区
+	readEOF              bool                      // 是否收到 CloseWrite 帧
+	writeClosed          bool                      // 是否已发送过 CloseWrite
+	writeCloseTime       atomic.Pointer[time.Time] // 保留单调时钟，避免系统时间回拨延长关闭等待
 	closeOnce            sync.Once
 	closeErr             error
 }
@@ -166,7 +167,8 @@ func (c *FramedConn) CloseWrite() error {
 				return nil // 锁已获取，但发现连接已经被关闭了
 			}
 			c.writeClosed = true
-			c.writeCloseTime = time.Now()
+			now := time.Now()
+			c.writeCloseTime.Store(&now)
 
 			// 发送一个2字节，值为0的帧
 			_, err := c.sessW.Write([]byte{0x00, 0x00})
@@ -194,9 +196,10 @@ func (c *FramedConn) Close() error {
 		}
 		_ = c.CloseWrite()
 		const minWait = 1500 * time.Millisecond
-		waited := time.Since(c.writeCloseTime)
-		if waited < minWait {
-			time.Sleep(minWait - waited)
+		if ts := c.writeCloseTime.Load(); ts != nil {
+			if remaining := minWait - time.Since(*ts); remaining > 0 {
+				time.Sleep(remaining)
+			}
 		}
 		c.closeErr = c.sessW.Close()
 	})

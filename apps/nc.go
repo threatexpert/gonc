@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	VERSION = "v2.6.16"
+	VERSION = "v2.6.17"
 )
 
 type AppNetcatConfig struct {
@@ -51,7 +51,7 @@ type AppNetcatConfig struct {
 
 	network, host, port, p2pSessionKey string
 	connConfig                         *secure.NegotiationConfig
-	sessionReady                       bool
+	progressState                      uint32
 	tlsVerifyCert                      bool
 	keepAlive                          int
 
@@ -1231,16 +1231,15 @@ func runP2PAndLanPassiveMode(console net.Conn, ncconfig *AppNetcatConfig) int {
 		ncconfig.ConsoleMode = false
 	}
 
-	var sessionReadyOnce sync.Once
 	var paths sync.WaitGroup
 	paths.Add(2)
 	go func() {
 		defer paths.Done()
-		runP2PAndLanPassivePath(ctx, console, ncconfig, publicPath, statsIn, statsOut, &sessionReadyOnce, publicCandidate)
+		runP2PAndLanPassivePath(ctx, console, ncconfig, publicPath, statsIn, statsOut, publicCandidate)
 	}()
 	go func() {
 		defer paths.Done()
-		runP2PAndLanPassivePath(ctx, console, ncconfig, lanPath, statsIn, statsOut, &sessionReadyOnce, publicCandidate)
+		runP2PAndLanPassivePath(ctx, console, ncconfig, lanPath, statsIn, statsOut, publicCandidate)
 	}()
 
 	paths.Wait()
@@ -1291,7 +1290,6 @@ func runP2PAndLanPassivePath(
 	path p2pAndLanPassivePath,
 	statsIn *misc.ProgressStats,
 	statsOut *misc.ProgressStats,
-	sessionReadyOnce *sync.Once,
 	publicCandidate *pendingP2PCandidate,
 ) {
 	for ctx.Err() == nil {
@@ -1323,11 +1321,7 @@ func runP2PAndLanPassivePath(
 			publicCandidateCanceled = publicCandidate.cancelCurrent(errP2PCandidateSuperseded)
 		}
 
-		sessionReadyOnce.Do(func() {
-			statsIn.ResetStart()
-			statsOut.ResetStart()
-			ncconfig.sessionReady = true
-		})
+		ncconfig.startProgressOnce(statsIn, statsOut)
 
 		if path.reportConnected {
 			reportSessionID := newP2PReportSessionID()
@@ -2264,6 +2258,22 @@ func disableTLS(ncconfig *AppNetcatConfig) {
 	ncconfig.tls13_forced = false
 }
 
+const (
+	progressPending uint32 = iota
+	progressStarting
+	progressReady
+)
+
+func (c *AppNetcatConfig) startProgressOnce(in, out *misc.ProgressStats) {
+	if !atomic.CompareAndSwapUint32(&c.progressState, progressPending, progressStarting) {
+		return
+	}
+	// 同一监听器可以并发接入多个连接。两个时间都重置后，统计协程才能读取。
+	in.ResetStart()
+	out.ResetStart()
+	atomic.StoreUint32(&c.progressState, progressReady)
+}
+
 func showProgress(ncconfig *AppNetcatConfig, statsIn, statsOut *misc.ProgressStats, done chan bool, wg *sync.WaitGroup) {
 	wg.Add(1)
 	ticker := time.NewTicker(1 * time.Second)
@@ -2272,7 +2282,7 @@ func showProgress(ncconfig *AppNetcatConfig, statsIn, statsOut *misc.ProgressSta
 		for {
 			select {
 			case <-ticker.C:
-				if ncconfig.sessionReady {
+				if atomic.LoadUint32(&ncconfig.progressState) == progressReady {
 					now := time.Now()
 					in := statsIn.Stats(now, false)
 					out := statsOut.Stats(now, false)
@@ -2313,7 +2323,7 @@ func showProgress(ncconfig *AppNetcatConfig, statsIn, statsOut *misc.ProgressSta
 
 			case <-done:
 				ticker.Stop()
-				if ncconfig.sessionReady {
+				if atomic.LoadUint32(&ncconfig.progressState) == progressReady {
 					// 打印最终进度
 					now := time.Now()
 					in := statsIn.Stats(now, true)
@@ -2767,11 +2777,7 @@ func handleNegotiatedConnection(console net.Conn, ncconfig *AppNetcatConfig, nco
 		}
 	}
 
-	if !ncconfig.sessionReady {
-		stats_in.ResetStart()
-		stats_out.ResetStart()
-		ncconfig.sessionReady = true
-	}
+	ncconfig.startProgressOnce(stats_in, stats_out)
 
 	// 默认使用标准输入输出
 	var input io.ReadCloser = console
@@ -3202,12 +3208,21 @@ func handleP2PConnection(console net.Conn, ncconfig *AppNetcatConfig, nconn *sec
 type NetcatMuxStreamHandler func(client, server net.Conn)
 
 func runMuxLocalListener(ncconfig *AppNetcatConfig, session interface{}, doneChan <-chan struct{}, handler NetcatMuxStreamHandler) error {
-	defer ncconfig.muxLocalListener.Close()
+	ln := ncconfig.muxLocalListener
+	if ln == nil {
+		return fmt.Errorf("local mux listener is nil")
+	}
+	defer ln.Close()
 
 	// 监听 doneChan (Session 死则 Listener 死)
+	stopWatcher := make(chan struct{})
+	defer close(stopWatcher)
 	go func() {
-		<-doneChan
-		ncconfig.muxLocalListener.Close()
+		select {
+		case <-doneChan:
+			ln.Close()
+		case <-stopWatcher:
+		}
 	}()
 
 	handleConn := func(c net.Conn) {
@@ -3223,7 +3238,7 @@ func runMuxLocalListener(ncconfig *AppNetcatConfig, session interface{}, doneCha
 	}
 
 	for {
-		conn, err := ncconfig.muxLocalListener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-doneChan:

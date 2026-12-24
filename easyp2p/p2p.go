@@ -1299,7 +1299,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				stopPunching()
 				pickOnce.Do(func() {
 					buconn.SetRemoteAddr(buconn.GetLastPacketRemoteAddr())
-					netx.SetUDPTTL(uconn, 64)
+					netx.SetUDPTTL(buconn.CurrentConn(), 64)
 					buconn.Write(punchPayload) //类似TCP三次握手收到SYN+ACK后，发送个ACK
 					if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
 						return
@@ -1334,11 +1334,12 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				return true
 			}
 
-			_, sendErr := uconn.WriteTo(punchPayload, remoteUDPAddr)
+			curConn := buconn.CurrentConn()
+			_, sendErr := curConn.WriteTo(punchPayload, remoteUDPAddr)
 			punchStats.noteSend(sendErr)
 			if err := sendErr; err != nil {
 				if errors.Is(err, os.ErrPermission) {
-					if _, ok := uconn.(*net.UDPConn); ok {
+					if _, ok := curConn.(*net.UDPConn); ok {
 						//ErrPermission可能是对方先发过来打洞包被macos防火墙拦住了，现在防火墙限制这个udp socket主动向对端这个地址发包了。
 						var uconnR net.PacketConn
 						p2pLogf(logWriter, "UDP sendto permission denied; try rebinding...\n")
@@ -1356,8 +1357,8 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							})
 							return true
 						} else {
-							uconn = uconnR
-							_, err = uconn.WriteTo(punchPayload, remoteUDPAddr)
+							curConn = uconnR
+							_, err = curConn.WriteTo(punchPayload, remoteUDPAddr)
 							punchStats.noteSend(err)
 							if err == nil {
 								//重建socket且发送成功了
@@ -1377,7 +1378,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
 				altUDPAddr, err := net.ResolveUDPAddr(network, altAddr)
 				if err == nil {
-					_, err = uconn.WriteTo(punchPayload, altUDPAddr)
+					_, err = curConn.WriteTo(punchPayload, altUDPAddr)
 				}
 				punchStats.noteSend(err)
 			}
@@ -1385,7 +1386,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			if udpLANProbeAddr != "" {
 				lanUDPAddr, err := net.ResolveUDPAddr(network, udpLANProbeAddr)
 				if err == nil {
-					_, err = uconn.WriteTo(punchPayload, lanUDPAddr)
+					_, err = curConn.WriteTo(punchPayload, lanUDPAddr)
 				}
 				punchStats.noteSend(err)
 			}
@@ -1415,7 +1416,8 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			default:
 				if randomDstPort {
 					randDstPorts := generateRandomPorts(PunchingRandomPortCount)
-					netx.SetUDPTTL(uconn, ttl)
+					curConn := buconn.CurrentConn()
+					netx.SetUDPTTL(curConn, ttl)
 					totalSent := PunchingRandomPortCount * len(remoteNatIPs)
 					p2pLogf(logWriter, "  ↑ Sending Random Dst Ports hole-punching packets to %d IP. TTL=%d; total=%d\n", len(remoteNatIPs), ttl, totalSent)
 					for _, rIP := range remoteNatIPs {
@@ -1423,7 +1425,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							addrStr := net.JoinHostPort(rIP, strconv.Itoa(randDstPorts[i]))
 							peerAddr, err := net.ResolveUDPAddr(network, addrStr)
 							if err == nil {
-								_, err = uconn.WriteTo(punchPayload, peerAddr)
+								_, err = curConn.WriteTo(punchPayload, peerAddr)
 							}
 							punchStats.noteSend(err)
 						}
@@ -1694,7 +1696,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		buconn.Close()
 		<-writerDone
 		if isSharedUDPConn {
-			uconnBrandnew, err = newConnFromPacketConn(uconn, addrPair.Remote.String())
+			uconnBrandnew, err = newConnFromPacketConn(buconn.CurrentConn(), addrPair.Remote.String())
 		} else {
 			uconnBrandnew, err = createUDPConnFromAddr(ctx, addrPair.Local, addrPair.Remote, false, sessCtx, logWriter)
 		}
@@ -1715,13 +1717,13 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		} else {
 			p2pLogf(logWriter, "P2P(UDP) connection established!\n")
 		}
-		laddr := uconn.LocalAddr()
+		laddr := buconn.LocalAddr()
 		raddr := buconn.RemoteAddr()
 		stopPunching()
 		buconn.Close()
 		<-writerDone
 		if isSharedUDPConn {
-			uconnBrandnew, err = newConnFromPacketConn(uconn, raddr.String())
+			uconnBrandnew, err = newConnFromPacketConn(buconn.CurrentConn(), raddr.String())
 		} else {
 			uconnBrandnew, err = createUDPConnFromAddr(ctx, laddr, raddr, forceRebind, sessCtx, logWriter)
 		}

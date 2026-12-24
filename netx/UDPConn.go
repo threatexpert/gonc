@@ -7,21 +7,24 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type BoundUDPConn struct {
 	conn           net.PacketConn
-	connmu         sync.Mutex
+	connmu         sync.RWMutex
+	metaMu         sync.RWMutex
 	supportRebuild bool
 	rebuildListen  func(string, *net.UDPAddr) (*net.UDPConn, error)
 	remoteAddr     net.Addr
 	keepOpen       bool
 	closeChan      chan struct{}
-	closeOnce      sync.Once // 保护closeChan
-	connCloseOnce  sync.Once // 保护底层连接
-	firstPacket    []byte    // 缓存的首包
+	closeOnce      sync.Once   // 保护closeChan
+	connCloseOnce  sync.Once   // 保护底层连接
+	closed         atomic.Bool // 全关闭后禁止重建，区别于 CloseWrite
+	firstPacket    []byte      // 缓存的首包
 	lastPacketAddr string
 
 	lastActiveTime time.Time     // 最后一次收到合法数据的时间
@@ -54,9 +57,19 @@ func NewBoundUDPConn(conn net.PacketConn, raddr string, keepOpen bool) *BoundUDP
 	}
 }
 
+// CurrentConn returns the underlying PacketConn safely.
+func (b *BoundUDPConn) CurrentConn() net.PacketConn {
+	b.connmu.RLock()
+	conn := b.conn
+	b.connmu.RUnlock()
+	return conn
+}
+
 // SetIdleTimeout 设置最大空闲时间，如果超过这个时间没收到数据，则Read返回错误
 func (b *BoundUDPConn) SetIdleTimeout(timeout time.Duration) {
+	b.metaMu.Lock()
 	b.idleTimeout = timeout
+	b.metaMu.Unlock()
 }
 
 // SetRemoteAddr 动态设置目标地址
@@ -65,28 +78,40 @@ func (b *BoundUDPConn) SetRemoteAddr(addr string) error {
 	if err != nil {
 		return err
 	}
+	b.metaMu.Lock()
 	b.remoteAddr = udpaddr
+	b.metaMu.Unlock()
 	return nil
 }
 
 func (b *BoundUDPConn) GetLastPacketRemoteAddr() string {
-	return b.lastPacketAddr
+	b.metaMu.RLock()
+	addr := b.lastPacketAddr
+	b.metaMu.RUnlock()
+	return addr
 }
 
 func (b *BoundUDPConn) SetSupportRebuild(support bool) {
+	b.connmu.Lock()
 	b.supportRebuild = support
+	b.connmu.Unlock()
 }
 
-// SetRebuildListener must be called before concurrent use. It preserves the
-// caller's interface policy when a failed UDP socket needs to be recreated.
+// SetRebuildListener preserves the caller's interface policy when a failed UDP
+// socket needs to be recreated.
 func (b *BoundUDPConn) SetRebuildListener(listen func(string, *net.UDPAddr) (*net.UDPConn, error)) {
+	b.connmu.Lock()
 	b.rebuildListen = listen
+	b.connmu.Unlock()
 }
 
 func (b *BoundUDPConn) Rebuild() (*net.UDPConn, error) {
 	b.connmu.Lock()
 	defer b.connmu.Unlock()
 
+	if b.closed.Load() {
+		return nil, net.ErrClosed
+	}
 	if b.conn == nil {
 		return nil, fmt.Errorf("connection is nil, cannot rebuild")
 	}
@@ -120,25 +145,33 @@ func (b *BoundUDPConn) Read(p []byte) (int, error) {
 	if b.firstPacket != nil {
 		n := copy(p, b.firstPacket)
 		b.firstPacket = nil
+		b.metaMu.Lock()
 		b.lastActiveTime = time.Now()
+		b.metaMu.Unlock()
 		return n, nil
 	}
 
 	for {
-		if b.supportRebuild {
-			b.connmu.Lock()
-			if b.conn == nil {
-				b.connmu.Unlock()
-				return 0, fmt.Errorf("invalid conn object")
-			}
+		b.connmu.RLock()
+		conn := b.conn
+		holdLock := b.supportRebuild
+		if !holdLock {
+			b.connmu.RUnlock()
 		}
-		b.conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-		n, addr, err := b.conn.ReadFrom(p)
-		if b.supportRebuild {
-			b.connmu.Unlock()
+		if conn == nil {
+			if holdLock {
+				b.connmu.RUnlock()
+			}
+			return 0, fmt.Errorf("invalid conn object")
+		}
+		conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		n, addr, err := conn.ReadFrom(p)
+		if holdLock {
+			b.connmu.RUnlock()
 		}
 		switch {
 		case err == nil:
+			remoteAddr := b.RemoteAddr()
 			addrValid := false
 			udpAddr, ok := addr.(*net.UDPAddr)
 			if !ok {
@@ -147,22 +180,28 @@ func (b *BoundUDPConn) Read(p []byte) (int, error) {
 					return 0, fmt.Errorf("received address is not a *net.UDPAddr or *NameUDPAddr, it's a %T", addr)
 				} else {
 					//域名的地址，这里就只判断端口，因为可能域名被解析为IP了
-					addrValid = b.remoteAddr == nil || isSamePort(nameAddr.String(), b.remoteAddr.String())
+					addrValid = remoteAddr == nil || isSamePort(nameAddr.String(), remoteAddr.String())
 				}
 			} else {
-				addrValid = b.remoteAddr == nil || isSameUDPAddress(udpAddr, b.remoteAddr)
+				addrValid = remoteAddr == nil || isSameUDPAddress(udpAddr, remoteAddr)
 			}
 			if addrValid {
+				b.metaMu.Lock()
 				b.lastPacketAddr = addr.String()
 				b.lastActiveTime = time.Now() // 更新最后活动时间
+				b.metaMu.Unlock()
 				return n, nil
 			}
 			continue
 
 		case isTimeout(err):
-			if b.idleTimeout > 0 {
-				if time.Since(b.lastActiveTime) > b.idleTimeout {
-					return 0, fmt.Errorf("idle timeout: no data received for %s", b.idleTimeout)
+			b.metaMu.RLock()
+			idleTimeout := b.idleTimeout
+			lastActiveTime := b.lastActiveTime
+			b.metaMu.RUnlock()
+			if idleTimeout > 0 {
+				if time.Since(lastActiveTime) > idleTimeout {
+					return 0, fmt.Errorf("idle timeout: no data received for %s", idleTimeout)
 				}
 			}
 			select {
@@ -180,30 +219,40 @@ func (b *BoundUDPConn) Read(p []byte) (int, error) {
 
 // Write 发送数据（线程安全版）
 func (b *BoundUDPConn) Write(p []byte) (int, error) {
-	if b.remoteAddr == nil {
+	remoteAddr := b.RemoteAddr()
+	if remoteAddr == nil {
 		return 0, fmt.Errorf("remote address not set")
 	}
-	return b.conn.WriteTo(p, b.remoteAddr)
+	conn := b.CurrentConn()
+	if conn == nil {
+		return 0, fmt.Errorf("invalid conn object")
+	}
+	return conn.WriteTo(p, remoteAddr)
 }
 
 func (b *BoundUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	n, err = b.Read(p)
 	if err == nil {
-		return n, b.remoteAddr, err
+		return n, b.RemoteAddr(), err
 	}
 	return 0, nil, err
 }
 
 func (b *BoundUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	if b.remoteAddr == nil {
+	remoteAddr := b.RemoteAddr()
+	if remoteAddr == nil {
 		return 0, fmt.Errorf("remote address not set")
 	}
 
-	if !isSameUDPAddress(addr, b.remoteAddr) {
-		return 0, fmt.Errorf("cannot write to %s, only bound to %s", addr.String(), b.remoteAddr.String())
+	if !isSameUDPAddress(addr, remoteAddr) {
+		return 0, fmt.Errorf("cannot write to %s, only bound to %s", addr.String(), remoteAddr.String())
 	}
 
-	return b.conn.WriteTo(p, b.remoteAddr)
+	conn := b.CurrentConn()
+	if conn == nil {
+		return 0, fmt.Errorf("invalid conn object")
+	}
+	return conn.WriteTo(p, remoteAddr)
 }
 
 // CloseWrite 半关闭（保持不变）
@@ -214,12 +263,14 @@ func (b *BoundUDPConn) CloseWrite() error {
 	return nil
 }
 
-// Close 全关闭（保持不变）
+// Close 禁止后续重建，并等待正在进行的 Rebuild 交出最新的套接字。
 func (b *BoundUDPConn) Close() error {
 	b.CloseWrite()
 	b.connCloseOnce.Do(func() {
-		if !b.keepOpen {
-			b.conn.Close()
+		b.closed.Store(true)
+		conn := b.CurrentConn()
+		if !b.keepOpen && conn != nil {
+			conn.Close()
 		}
 	})
 	return nil
@@ -227,33 +278,46 @@ func (b *BoundUDPConn) Close() error {
 
 // LocalAddr 返回本地地址
 func (b *BoundUDPConn) LocalAddr() net.Addr {
-	b.connmu.Lock()
-	defer b.connmu.Unlock()
-
-	if b.conn == nil {
+	conn := b.CurrentConn()
+	if conn == nil {
 		return nil
 	}
-	return b.conn.LocalAddr()
+	return conn.LocalAddr()
 }
 
 // RemoteAddr 返回绑定的远端地址
 func (b *BoundUDPConn) RemoteAddr() net.Addr {
-	return b.remoteAddr
+	b.metaMu.RLock()
+	addr := b.remoteAddr
+	b.metaMu.RUnlock()
+	return addr
 }
 
 // SetDeadline 设置读写超时
 func (b *BoundUDPConn) SetDeadline(t time.Time) error {
-	return b.conn.SetDeadline(t)
+	conn := b.CurrentConn()
+	if conn == nil {
+		return fmt.Errorf("invalid conn object")
+	}
+	return conn.SetDeadline(t)
 }
 
 // SetReadDeadline 设置读超时
 func (b *BoundUDPConn) SetReadDeadline(t time.Time) error {
-	return b.conn.SetReadDeadline(t)
+	conn := b.CurrentConn()
+	if conn == nil {
+		return fmt.Errorf("invalid conn object")
+	}
+	return conn.SetReadDeadline(t)
 }
 
 // SetWriteDeadline 设置写超时
 func (b *BoundUDPConn) SetWriteDeadline(t time.Time) error {
-	return b.conn.SetWriteDeadline(t)
+	conn := b.CurrentConn()
+	if conn == nil {
+		return fmt.Errorf("invalid conn object")
+	}
+	return conn.SetWriteDeadline(t)
 }
 
 type PacketConnWrapper struct {
@@ -301,6 +365,7 @@ func (d *PacketConnWrapper) SetWriteDeadline(t time.Time) error {
 // 它会将所有 Write 操作都发送到固定的远端地址。
 type ConnFromPacketConn struct {
 	net.PacketConn
+	mu                 sync.RWMutex
 	SupportNameUDPAddr bool
 	updateNameUDPAddr  bool
 	remoteAddr         net.Addr
@@ -340,9 +405,11 @@ func (c *ConnFromPacketConn) Config(supportNameUDPAddr bool, raddr string) error
 			return fmt.Errorf("invalid remote address: %s", raddr)
 		}
 	}
+	c.mu.Lock()
 	c.updateNameUDPAddr = false
 	c.SupportNameUDPAddr = supportNameUDPAddr
 	c.remoteAddr = remoteAddr
+	c.mu.Unlock()
 	return nil
 }
 
@@ -351,10 +418,17 @@ func (c *ConnFromPacketConn) Read(b []byte) (int, error) {
 	// 调用底层的 ReadFrom，但忽略返回的 addr
 	n, a, err := c.PacketConn.ReadFrom(b)
 	if err == nil {
-		if c.SupportNameUDPAddr && !c.updateNameUDPAddr {
-			//第一个回复包，把NameUDPAddr的地址更新一下
-			c.remoteAddr = a
-			c.updateNameUDPAddr = true
+		c.mu.RLock()
+		needUpdate := c.SupportNameUDPAddr && !c.updateNameUDPAddr
+		c.mu.RUnlock()
+		if needUpdate {
+			c.mu.Lock()
+			if c.SupportNameUDPAddr && !c.updateNameUDPAddr {
+				//第一个回复包，把NameUDPAddr的地址更新一下
+				c.remoteAddr = a
+				c.updateNameUDPAddr = true
+			}
+			c.mu.Unlock()
 		}
 	}
 	return n, err
@@ -362,15 +436,19 @@ func (c *ConnFromPacketConn) Read(b []byte) (int, error) {
 
 // Write 将数据写入到固定的远端地址。
 func (c *ConnFromPacketConn) Write(b []byte) (int, error) {
-	if c.remoteAddr == nil {
+	raddr := c.RemoteAddr()
+	if raddr == nil {
 		return 0, fmt.Errorf("remote address not set")
 	}
-	return c.PacketConn.WriteTo(b, c.remoteAddr)
+	return c.PacketConn.WriteTo(b, raddr)
 }
 
 // RemoteAddr 返回固定的远端地址。
 func (c *ConnFromPacketConn) RemoteAddr() net.Addr {
-	return c.remoteAddr
+	c.mu.RLock()
+	raddr := c.remoteAddr
+	c.mu.RUnlock()
+	return raddr
 }
 
 func isSameUDPAddress(addr1, addr2 net.Addr) bool {
