@@ -704,7 +704,11 @@ func configTCPKeepalive(conn net.Conn, keepAlive int) {
 }
 
 func configUDPConn(conn net.Conn) {
-	udpConn, ok := conn.(*net.UDPConn)
+	// Also matches wrappers that forward to a UDP socket, such as easyp2p's.
+	udpConn, ok := conn.(interface {
+		SetReadBuffer(bytes int) error
+		SetWriteBuffer(bytes int) error
+	})
 	if ok {
 		udpConn.SetReadBuffer(512 * 1024)
 		udpConn.SetWriteBuffer(512 * 1024)

@@ -159,6 +159,18 @@ gonc -p2p mysecret123 -x2 "-psk simplekey123 1.2.3.4:1080"
 
 ## VPN 接管期间指定物理出口
 
+### 虚拟 TUN（`198.18.0.0/15`）自动绕过与关闭方式
+
+未显式指定 `-local` 且未使用强制中继 `-x` 时，如果 P2P STUN 探测落入 `198.18.0.0/15`（常见代理客户端的 TUN 虚拟网卡或 Fake-IP 网段），`gonc` 默认会自动在物理 IPv4 出口网卡上使用直连公网 DNS 重新探测 STUN，并在后续 IPv4 P2P 打洞与数据传输中绕过 TUN，以恢复直连打洞（含 TCP）并避免代理分流造成的非对称路由问题。物理网卡不可直连外网时会自动回退到原 TUN 流程。
+
+> 注意：自动绕过会把本机真实物理出口的公网 IP 发送给 P2P 对端。如果你开启了全局代理/隐私 VPN 且不希望绕过 TUN 暴露真实公网 IP，可通过以下任一方式关闭自动绕过：
+>
+> - 设置环境变量 `GONC_NO_TUN_BYPASS=1`（禁用自动绕过，全部流量保持在原 TUN 路径内）；
+> - 显式使用 `-local <TUN_IP>:0` 绑定虚拟网卡地址；
+> - 或使用 `-x <socks5代理>` 强制通过中继代理转发。
+
+### 手动通过 `-local` 绑定指定接口
+
 在 Windows、macOS 和 Linux 上，`-local <本机IP>:0` 会把常规直连 P2P/STUN、MQTT 和普通直接拨号的 socket 同时约束到该 IP 所属接口。macOS 使用 `IP_BOUND_IF` / `IPV6_BOUND_IF`，Windows 使用 `IP_UNICAST_IF` / `IPV6_UNICAST_IF`，Linux 使用 `SO_BINDTODEVICE`。每次重连重新查找接口，找不到地址或设置失败时返回错误，不回退到未绑定的 socket。未指定源 IP、通配地址及回环地址保留原有行为；Android 不增加此约束。
 
 DNS 请求是独立 socket。桌面端要让 MQTT/STUN 域名解析也使用该出口，请同时指定可达的 DNS 服务器 IP，例如：

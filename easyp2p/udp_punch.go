@@ -1,6 +1,7 @@
 package easyp2p
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -8,13 +9,56 @@ import (
 	"time"
 )
 
+type udpPunchPacketKind uint8
+
+const (
+	udpPunchPacketUnknown udpPunchPacketKind = iota
+	udpPunchPacketLegacy
+	udpPunchPacketPing
+	udpPunchPacketPong
+	udpPunchPacketAck
+)
+
+func makeUDPPunchPackets(base []byte, bidi bool) (ping, pong, ack []byte) {
+	if !bidi {
+		return base, base, base
+	}
+	ping = append(append([]byte(nil), base...), '1')
+	pong = append(append([]byte(nil), base...), '2')
+	ack = append(append([]byte(nil), base...), '3')
+	return ping, pong, ack
+}
+
+func classifyUDPPunchPacket(pkt, base []byte, bidi bool) udpPunchPacketKind {
+	if !bidi {
+		if bytes.Equal(pkt, base) {
+			return udpPunchPacketLegacy
+		}
+		return udpPunchPacketUnknown
+	}
+	if len(pkt) != len(base)+1 || !bytes.Equal(pkt[:len(base)], base) {
+		return udpPunchPacketUnknown
+	}
+	switch pkt[len(base)] {
+	case '1':
+		return udpPunchPacketPing
+	case '2':
+		return udpPunchPacketPong
+	case '3':
+		return udpPunchPacketAck
+	default:
+		return udpPunchPacketUnknown
+	}
+}
+
 // Diagnostics are collected silently and appended only to traversal failures.
 // Send counts measure local writes, not delivery to the peer.
 type udpPunchStats struct {
-	mu                        sync.Mutex
-	active, exits, readErrors int
-	sent, failed, bindFailed  int
-	first                     error
+	mu                                      sync.Mutex
+	active, exits, readErrors               int
+	sent, failed, bindFailed                int
+	recvPing, recvPong, recvAck, recvOther  int
+	first                                   error
 }
 
 func (s *udpPunchStats) noteSend(err error) {
@@ -39,6 +83,21 @@ func (s *udpPunchStats) noteBindError(err error) {
 	}
 }
 
+func (s *udpPunchStats) noteRecv(kind udpPunchPacketKind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch kind {
+	case udpPunchPacketPing:
+		s.recvPing++
+	case udpPunchPacketPong:
+		s.recvPong++
+	case udpPunchPacketAck:
+		s.recvAck++
+	case udpPunchPacketUnknown:
+		s.recvOther++
+	}
+}
+
 func (s *udpPunchStats) summary() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -46,7 +105,12 @@ func (s *udpPunchStats) summary() string {
 	if s.first != nil {
 		first = s.first.Error()
 	}
-	return fmt.Sprintf("sent=%d; failed=%d; bind_failed=%d; receivers=%d; read_exits=%d; read_errors=%d; first_error=%q", s.sent, s.failed, s.bindFailed, s.active, s.exits, s.readErrors, first)
+	out := fmt.Sprintf("sent=%d; failed=%d; bind_failed=%d; receivers=%d; read_exits=%d; read_errors=%d; first_error=%q; recv_ping=%d; recv_pong=%d; recv_ack=%d; recv_other=%d",
+		s.sent, s.failed, s.bindFailed, s.active, s.exits, s.readErrors, first, s.recvPing, s.recvPong, s.recvAck, s.recvOther)
+	if s.recvPing > 0 && s.recvPong == 0 && s.recvAck == 0 {
+		out += "; asymmetric_path=true"
+	}
+	return out
 }
 
 type udpPunchReceiver struct {

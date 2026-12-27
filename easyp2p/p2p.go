@@ -54,6 +54,8 @@ var (
 const (
 	// CapMultiExitUDPPunch 能力标识，支持并行UDP打洞
 	CapMultiExitUDPPunch = "multi-exit-udp-punch"
+	// CapUDPBidiPunch 能力标识，支持UDP双向确认打洞（防非对称路由误判）
+	CapUDPBidiPunch = "udp-bidi-punch"
 )
 
 // P2PSessionContext 描述一次打洞会话的全局上下文（所有候选共享）
@@ -63,7 +65,8 @@ type P2PSessionContext struct {
 	MQTTSignal            *MQTTSignalSession
 	LocalBindIP           string
 	localDevice           string
-	LocalPublicIPv4Count  int // 本端公网IPv4出口数量，用于调整打洞策略
+	autoBypassDevice4     string // 自动绕过虚拟TUN（198.18.0.0/15）时绑定的物理IPv4网卡名
+	LocalPublicIPv4Count  int    // 本端公网IPv4出口数量，用于调整打洞策略
 	LocalPublicIPv6Count  int
 	RemotePublicIPv4Count int
 	RemotePublicIPv6Count int
@@ -544,7 +547,13 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 		return nil, nil, cause
 	}
 
-	myInfoForExchange.Addresses, _, _ = DetectNATAddressInfoContext(ctx, networks, bind, relayConn, logWriter)
+	var initialStunResults []*STUNResult
+	myInfoForExchange.Addresses, initialStunResults, _ = DetectNATAddressInfoContext(ctx, networks, bind, relayConn, logWriter)
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, nil, cause
+	}
+	var autoBypassDevice4 string
+	myInfoForExchange.Addresses, autoBypassDevice4 = maybeBypassVirtualTUN(ctx, networks, bind, relayConn, myInfoForExchange.Addresses, initialStunResults, logWriter)
 	if cause := context.Cause(ctx); cause != nil {
 		return nil, nil, cause
 	}
@@ -554,11 +563,20 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 		CapLANProbe,          // LAN 直连探测能力
 		CapCanonicalLANProbe, // 方向无关的 LANProbeOnly 候选选择
 		CapMultiExitUDPPunch, // 多出口并行UDP打洞能力
+		CapUDPBidiPunch,      // UDP双向确认打洞能力
 	}
 
 	if os.Getenv("CAP_MEP_DEBUG") == "0" {
 		for i, v := range myInfoForExchange.Caps {
 			if v == CapMultiExitUDPPunch {
+				myInfoForExchange.Caps[i] = "!" + v
+				break
+			}
+		}
+	}
+	if os.Getenv("CAP_UDP_BIDI_DEBUG") == "0" {
+		for i, v := range myInfoForExchange.Caps {
+			if v == CapUDPBidiPunch {
 				myInfoForExchange.Caps[i] = "!" + v
 				break
 			}
@@ -685,6 +703,7 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 		MQTTSignal:            signal,
 		LocalBindIP:           explicitIP,
 		localDevice:           binding.Device,
+		autoBypassDevice4:     autoBypassDevice4,
 		tunnelNetwork:         netx.TunnelNetworkFrom(ctx),
 		LocalPublicIPv4Count:  LocalPublicIPv4Count,
 		LocalPublicIPv6Count:  LocalPublicIPv6Count,
@@ -1234,6 +1253,24 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 	buconn.SetSupportRebuild(true)
 	var pickOnce sync.Once
 	var forceRebind bool
+	var buconnWriteMu sync.Mutex
+
+	bidiPunch := !relayMode && sessCtx != nil &&
+		hasCap(sessCtx.LocalCaps, CapUDPBidiPunch) &&
+		hasCap(sessCtx.RemoteCaps, CapUDPBidiPunch)
+	pingPayload, pongPayload, ackPayload := makeUDPPunchPackets(punchPayload, bidiPunch)
+
+	writeBuconnWithTTL := func(payload []byte, dst net.Addr, pktTTL int) error {
+		buconnWriteMu.Lock()
+		defer buconnWriteMu.Unlock()
+		curConn := buconn.CurrentConn()
+		if curConn == nil {
+			return net.ErrClosed
+		}
+		_ = netx.SetUDPTTL(curConn, pktTTL)
+		_, err := curConn.WriteTo(payload, dst)
+		return err
+	}
 
 	netx.SetUDPTTL(uconn, ttl)
 
@@ -1282,6 +1319,58 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		receiver := newUDPPunchReceiver(punchStats, nil)
 		defer receiver.finish()
 		buf := make([]byte, 1024)
+		var replyMu sync.Mutex
+		var replyStopped bool
+		var replyTimers []*time.Timer
+		lastReplyAt := make(map[string]time.Time)
+		defer func() {
+			replyMu.Lock()
+			replyStopped = true
+			for _, t := range replyTimers {
+				t.Stop()
+			}
+			replyTimers = nil
+			replyMu.Unlock()
+		}()
+		replyOnBuconn := func(fromAddrStr string, replyPayload []byte) {
+			fromUDPAddr, err := net.ResolveUDPAddr(network, fromAddrStr)
+			if err != nil {
+				return
+			}
+			now := time.Now()
+			replyMu.Lock()
+			if replyStopped {
+				replyMu.Unlock()
+				return
+			}
+			firstForAddr := lastReplyAt[fromAddrStr].IsZero()
+			if !firstForAddr && now.Sub(lastReplyAt[fromAddrStr]) < 100*time.Millisecond {
+				replyMu.Unlock()
+				return
+			}
+			lastReplyAt[fromAddrStr] = now
+			replyMu.Unlock()
+
+			_ = writeBuconnWithTTL(replyPayload, fromUDPAddr, 64)
+
+			if firstForAddr {
+				replyMu.Lock()
+				if !replyStopped {
+					t := time.AfterFunc(150*time.Millisecond, func() {
+						replyMu.Lock()
+						stopped := replyStopped
+						replyMu.Unlock()
+						if stopped || ctxStopPunching.Err() != nil {
+							return
+						}
+						_ = writeBuconnWithTTL(replyPayload, fromUDPAddr, 64)
+					})
+					replyTimers = append(replyTimers, t)
+				}
+				replyMu.Unlock()
+			}
+		}
+
 		for {
 			n, err := readUDPPunchPacket(ctxRound, receiver, buconn.Read, buf)
 			if err != nil {
@@ -1295,16 +1384,69 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				return
 			}
 
-			if bytes.Equal(buf[:n], punchPayload) {
+			fromAddrStr := buconn.GetLastPacketRemoteAddr()
+			kind := classifyUDPPunchPacket(buf[:n], punchPayload, bidiPunch)
+			punchStats.noteRecv(kind)
+
+			switch kind {
+			case udpPunchPacketLegacy:
 				stopPunching()
 				pickOnce.Do(func() {
-					buconn.SetRemoteAddr(buconn.GetLastPacketRemoteAddr())
-					netx.SetUDPTTL(buconn.CurrentConn(), 64)
-					buconn.Write(punchPayload) //类似TCP三次握手收到SYN+ACK后，发送个ACK
+					buconn.SetRemoteAddr(fromAddrStr)
+					buconnWriteMu.Lock()
+					_ = netx.SetUDPTTL(buconn.CurrentConn(), 64)
+					_, _ = buconn.Write(punchPayload) //类似TCP三次握手收到SYN+ACK后，发送个ACK
+					buconnWriteMu.Unlock()
 					if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
 						return
 					}
-					buconn.Write(punchPayload)
+					buconnWriteMu.Lock()
+					_, _ = buconn.Write(punchPayload)
+					buconnWriteMu.Unlock()
+					select {
+					case recvChan <- true:
+					case <-ctxRound.Done():
+					}
+				})
+				return
+
+			case udpPunchPacketPing:
+				// 单向收包不退出打洞，避免非对称路由（如代理进、直连出）误判成功。
+				if isClient {
+					replyOnBuconn(fromAddrStr, pongPayload)
+				} else {
+					replyOnBuconn(fromAddrStr, pingPayload)
+				}
+
+			case udpPunchPacketPong:
+				// Server 为唯一仲裁者：收到对端 PONG 表示双向打通，先锁定并重绑新 socket，再发 ACK。
+				if isClient {
+					continue
+				}
+				stopPunching()
+				pickOnce.Do(func() {
+					buconn.SetRemoteAddr(fromAddrStr)
+					buconnWriteMu.Lock()
+					_ = netx.SetUDPTTL(buconn.CurrentConn(), 64)
+					buconnWriteMu.Unlock()
+					select {
+					case recvChan <- true:
+					case <-ctxRound.Done():
+					}
+				})
+				return
+
+			case udpPunchPacketAck:
+				// Client 收到 Server 的 ACK 后才锁定链路，保证双方选定同一条对称路径。
+				if !isClient {
+					continue
+				}
+				stopPunching()
+				pickOnce.Do(func() {
+					buconn.SetRemoteAddr(fromAddrStr)
+					buconnWriteMu.Lock()
+					_ = netx.SetUDPTTL(buconn.CurrentConn(), 64)
+					buconnWriteMu.Unlock()
 					select {
 					case recvChan <- true:
 					case <-ctxRound.Done():
@@ -1334,8 +1476,11 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				return true
 			}
 
+			buconnWriteMu.Lock()
 			curConn := buconn.CurrentConn()
-			_, sendErr := curConn.WriteTo(punchPayload, remoteUDPAddr)
+			_ = netx.SetUDPTTL(curConn, ttl)
+			_, sendErr := curConn.WriteTo(pingPayload, remoteUDPAddr)
+			buconnWriteMu.Unlock()
 			punchStats.noteSend(sendErr)
 			if err := sendErr; err != nil {
 				if errors.Is(err, os.ErrPermission) {
@@ -1343,7 +1488,9 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						//ErrPermission可能是对方先发过来打洞包被macos防火墙拦住了，现在防火墙限制这个udp socket主动向对端这个地址发包了。
 						var uconnR net.PacketConn
 						p2pLogf(logWriter, "UDP sendto permission denied; try rebinding...\n")
+						buconnWriteMu.Lock()
 						uconnR, err = buconn.Rebuild() //尝试关闭socket，重新创建，并立刻主动发包打通防火墙
+						buconnWriteMu.Unlock()
 						if err != nil {
 							//无法重建socket，标志forceRebind，后续用dial+reuseport，本地地址用全零的方式重建
 							stopPunching()
@@ -1357,8 +1504,11 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							})
 							return true
 						} else {
+							buconnWriteMu.Lock()
 							curConn = uconnR
-							_, err = curConn.WriteTo(punchPayload, remoteUDPAddr)
+							_ = netx.SetUDPTTL(curConn, ttl)
+							_, err = curConn.WriteTo(pingPayload, remoteUDPAddr)
+							buconnWriteMu.Unlock()
 							punchStats.noteSend(err)
 							if err == nil {
 								//重建socket且发送成功了
@@ -1378,7 +1528,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
 				altUDPAddr, err := net.ResolveUDPAddr(network, altAddr)
 				if err == nil {
-					_, err = curConn.WriteTo(punchPayload, altUDPAddr)
+					err = writeBuconnWithTTL(pingPayload, altUDPAddr, ttl)
 				}
 				punchStats.noteSend(err)
 			}
@@ -1386,7 +1536,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			if udpLANProbeAddr != "" {
 				lanUDPAddr, err := net.ResolveUDPAddr(network, udpLANProbeAddr)
 				if err == nil {
-					_, err = curConn.WriteTo(punchPayload, lanUDPAddr)
+					err = writeBuconnWithTTL(pingPayload, lanUDPAddr, ttl)
 				}
 				punchStats.noteSend(err)
 			}
@@ -1415,17 +1565,25 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				return false
 			default:
 				if randomDstPort {
-					randDstPorts := generateRandomPorts(PunchingRandomPortCount)
-					curConn := buconn.CurrentConn()
-					netx.SetUDPTTL(curConn, ttl)
-					totalSent := PunchingRandomPortCount * len(remoteNatIPs)
+					perIP := PunchingRandomPortCount
+					if len(remoteNatIPs) > 1 {
+						perIP = max(PunchingRandomPortCount/len(remoteNatIPs), min(PunchingRandomPortCount, 300))
+					}
+					randDstPorts := make([][]int, len(remoteNatIPs))
+					for idx := range remoteNatIPs {
+						randDstPorts[idx] = generateRandomPorts(perIP)
+					}
+					totalSent := perIP * len(remoteNatIPs)
 					p2pLogf(logWriter, "  ↑ Sending Random Dst Ports hole-punching packets to %d IP. TTL=%d; total=%d\n", len(remoteNatIPs), ttl, totalSent)
-					for _, rIP := range remoteNatIPs {
-						for i := 0; i < PunchingRandomPortCount; i++ {
-							addrStr := net.JoinHostPort(rIP, strconv.Itoa(randDstPorts[i]))
+					for i := 0; i < perIP; i++ {
+						if ctxStopPunching.Err() != nil {
+							break
+						}
+						for idx, rIP := range remoteNatIPs {
+							addrStr := net.JoinHostPort(rIP, strconv.Itoa(randDstPorts[idx][i]))
 							peerAddr, err := net.ResolveUDPAddr(network, addrStr)
 							if err == nil {
-								_, err = curConn.WriteTo(punchPayload, peerAddr)
+								err = writeBuconnWithTTL(pingPayload, peerAddr, ttl)
 							}
 							punchStats.noteSend(err)
 						}
@@ -1478,7 +1636,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				// Send punch packet to all remote addresses
 				sent := false
 				for _, ra := range allRemoteUDPAddrs {
-					_, err := conn.WriteToUDP(punchPayload, ra)
+					_, err := conn.WriteToUDP(pingPayload, ra)
 					punchStats.noteSend(err)
 					if err == nil {
 						sent = true
@@ -1491,7 +1649,23 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				sourceReaders.Add(1)
 				go func(c *net.UDPConn, receiver *udpPunchReceiver) {
 					defer sourceReaders.Done()
-					defer receiver.finish()
+					var cWriteMu sync.Mutex
+					var retryTimer *time.Timer
+					var lastReply time.Time
+					var replyStopped bool
+					stopReplies := func() {
+						cWriteMu.Lock()
+						replyStopped = true
+						if retryTimer != nil {
+							retryTimer.Stop()
+							retryTimer = nil
+						}
+						cWriteMu.Unlock()
+					}
+					defer func() {
+						stopReplies()
+						receiver.finish()
+					}()
 
 					// 读取响应
 					buf := make([]byte, 32)
@@ -1506,34 +1680,98 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							return // 超时或读取错误
 						}
 
-						// 检查是否为有效打洞包
-						if !bytes.Equal(buf[:n], punchPayload) {
-							continue
-						}
-						if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
-							return
-						}
+						kind := classifyUDPPunchPacket(buf[:n], punchPayload, bidiPunch)
+						punchStats.noteRecv(kind)
 
-						// 避免回复多个成功打出的洞
-						// 只有第一个成功的协程会执行后续操作
-						pickOnce.Do(func() {
-							// 标记成功并发送确认包
-							netx.SetUDPTTL(c, 64)
-							_, _ = c.WriteToUDP(punchPayload, raddr)
-							if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
+						switch kind {
+						case udpPunchPacketLegacy:
+							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
 								return
 							}
-							_, _ = c.WriteToUDP(punchPayload, raddr)
+							// 避免回复多个成功打出的洞
+							// 只有第一个成功的协程会执行后续操作
+							pickOnce.Do(func() {
+								// 标记成功并发送确认包
+								netx.SetUDPTTL(c, 64)
+								_, _ = c.WriteToUDP(punchPayload, raddr)
+								if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
+									return
+								}
+								_, _ = c.WriteToUDP(punchPayload, raddr)
 
-							// 获取本地地址并传递结果
-							laddr := c.LocalAddr().(*net.UDPAddr)
-							receiver.finish() // Close before the selected port is rebound.
-							select {
-							case gotHoleCh <- AddrPair{laddr, raddr}:
-							default:
+								// 获取本地地址并传递结果
+								laddr := c.LocalAddr().(*net.UDPAddr)
+								receiver.finish() // Close before the selected port is rebound.
+								select {
+								case gotHoleCh <- AddrPair{laddr, raddr}:
+								default:
+								}
+							})
+							return
+
+						case udpPunchPacketPing:
+							replyPayload := pongPayload
+							if !isClient {
+								replyPayload = pingPayload
 							}
-						})
-						break
+							now := time.Now()
+							cWriteMu.Lock()
+							if !replyStopped && (lastReply.IsZero() || now.Sub(lastReply) >= 100*time.Millisecond) {
+								firstReply := lastReply.IsZero()
+								lastReply = now
+								_ = netx.SetUDPTTL(c, 64)
+								_, _ = c.WriteToUDP(replyPayload, raddr)
+								if firstReply && retryTimer == nil {
+									dst := &net.UDPAddr{IP: append(net.IP(nil), raddr.IP...), Port: raddr.Port, Zone: raddr.Zone}
+									retryTimer = time.AfterFunc(150*time.Millisecond, func() {
+										cWriteMu.Lock()
+										defer cWriteMu.Unlock()
+										if replyStopped || ctxStopPunching.Err() != nil || !receiver.active.Load() {
+											return
+										}
+										_ = netx.SetUDPTTL(c, 64)
+										_, _ = c.WriteToUDP(replyPayload, dst)
+									})
+								}
+							}
+							cWriteMu.Unlock()
+
+						case udpPunchPacketPong:
+							if isClient {
+								continue
+							}
+							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
+								return
+							}
+							pickOnce.Do(func() {
+								stopReplies()
+								laddr := c.LocalAddr().(*net.UDPAddr)
+								receiver.finish() // Close before the selected port is rebound.
+								select {
+								case gotHoleCh <- AddrPair{laddr, raddr}:
+								default:
+								}
+							})
+							return
+
+						case udpPunchPacketAck:
+							if !isClient {
+								continue
+							}
+							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
+								return
+							}
+							pickOnce.Do(func() {
+								stopReplies()
+								laddr := c.LocalAddr().(*net.UDPAddr)
+								receiver.finish() // Close before the selected port is rebound.
+								select {
+								case gotHoleCh <- AddrPair{laddr, raddr}:
+								default:
+								}
+							})
+							return
+						}
 					}
 				}(conn, receiver)
 			}
@@ -1558,7 +1796,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				netx.SetUDPTTL(newConn, ttl)
 
 				// 向远端主地址发包
-				newConn.WriteToUDP(punchPayload, remoteUDPAddr)
+				newConn.WriteToUDP(pingPayload, remoteUDPAddr)
 
 				p2pLogf(logWriter, "  ↑ Sent PING to relay using new fresh src port: %s (%d)\n", newConn.LocalAddr(), i+1)
 
@@ -1677,6 +1915,30 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		}
 	}()
 
+	// finishPunch sends the closing handshake packet from the rebuilt socket.
+	// Rebinding first keeps the peer's first data out of the closing punch socket.
+	finishPunch := func(conn net.Conn, forced bool) net.Conn {
+		if !bidiPunch {
+			//这个新的socket立刻主动发包打通本机防火墙
+			_, _ = conn.Write(punchPayload)
+			return conn
+		}
+		if isClient && !forced {
+			// The server is already committed; this ACK only stops its repeats.
+			_, _ = conn.Write(ackPayload)
+			return newPunchedUDPConn(conn, punchPayload, nil)
+		}
+		repeat := ackPayload
+		if isClient {
+			// Client fell back to forceRebind before completing PONG->ACK;
+			// send PONG so Server (which waits for PONG and ignores ACK) commits.
+			repeat = pongPayload
+		}
+		punched := newPunchedUDPConn(conn, punchPayload, repeat)
+		_ = netx.WaitContext(ctxRound, udpPunchRebindGrace)
+		return punched
+	}
+
 	// 等待结果
 	var errFin error
 	var uconnBrandnew net.Conn
@@ -1703,8 +1965,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		if err != nil {
 			errFin = fmt.Errorf("error binding UDP address: %v", err)
 		} else {
-			//这个新的socket立刻主动发包打通本机防火墙
-			uconnBrandnew.Write(punchPayload)
+			uconnBrandnew = finishPunch(uconnBrandnew, false)
 		}
 	case <-recvChan:
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1730,8 +1991,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		if err != nil {
 			errFin = fmt.Errorf("error binding UDP address: %v", err)
 		} else {
-			//这个新的socket立刻主动发包打通本机防火墙
-			uconnBrandnew.Write(punchPayload)
+			uconnBrandnew = finishPunch(uconnBrandnew, forceRebind)
 		}
 	case errFin = <-errChan:
 		buconn.Close()
@@ -1842,7 +2102,15 @@ func createUDPConnFromAddrWithDial(
 }
 
 func dialUDPConnFromAddr(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, session *P2PSessionContext) (net.Conn, error) {
-	if (session != nil && session.tunnelNetwork != nil) || session.bindsLocalInterface() {
+	dialNet := "udp"
+	if ra != nil && ra.IP != nil {
+		if ra.IP.To4() != nil {
+			dialNet = "udp4"
+		} else {
+			dialNet = "udp6"
+		}
+	}
+	if (session != nil && session.tunnelNetwork != nil) || session.bindsLocalInterfaceFor(la) {
 		local := la
 		var previous func(string, string, syscall.RawConn) error
 		if forcelyBind {
@@ -1852,7 +2120,7 @@ func dialUDPConnFromAddr(la, ra *net.UDPAddr, forcelyBind, reuseAddr bool, sessi
 			previous = netx.ControlUDP
 		}
 		d := net.Dialer{LocalAddr: local, Control: session.localControl(la, previous)}
-		return d.Dial("udp", ra.String())
+		return d.Dial(dialNet, ra.String())
 	}
 
 	if forcelyBind {

@@ -64,8 +64,8 @@ func validateNatIP(natIP net.IP, remoteAddr net.Addr) error {
 		return fmt.Errorf("NAT IP is nil")
 	}
 
-	// Check private/reserved ranges
-	if natIP.IsPrivate() || natIP.IsLoopback() || natIP.IsLinkLocalUnicast() || natIP.IsLinkLocalMulticast() || natIP.IsUnspecified() {
+	// Check private/reserved ranges (including RFC 2544 198.18.0.0/15 Fake-IP/TUN range)
+	if natIP.IsPrivate() || natIP.IsLoopback() || natIP.IsLinkLocalUnicast() || natIP.IsLinkLocalMulticast() || natIP.IsUnspecified() || netx.IsBenchmarkTUNIP(natIP) {
 		return fmt.Errorf("NAT IP %s is a private/reserved address", natIP)
 	}
 
