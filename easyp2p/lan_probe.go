@@ -17,7 +17,10 @@ package easyp2p
 //   - 不改变任何现有通信协议和打洞逻辑
 // ============================================================================
 
-import "net"
+import (
+	"net"
+	"os"
+)
 
 const (
 	// CapLANProbe 能力标识，用于 exchangeAddressPayload.Caps 版本协商
@@ -25,6 +28,10 @@ const (
 	// CapCanonicalLANProbe 表示支持以方向无关的方式选择 LANProbeOnly 候选。
 	CapCanonicalLANProbe = "lan-probe-canonical-v2"
 )
+
+func isLANProbeDisabled() bool {
+	return os.Getenv("GONC_NO_LAN_PROBE") == "1"
+}
 
 // bothPrivateLAN 检查两个地址（host:port 格式）是否都是私有 IP
 func bothPrivateLAN(lanAddr1, lanAddr2 string) bool {
@@ -74,6 +81,9 @@ func isGatewayWithInternal(p2pInfo *P2PAddressInfo) bool {
 //  3. 双方的 LAN 地址都是私有 IP，或者是网关+内网机器的场景
 //  4. 双方的 LAN 地址和 NAT 地址不同（说明确实在 NAT 后面）
 func shouldTryLANProbe(inSameLAN bool, round int, p2pInfo *P2PAddressInfo) bool {
+	if isLANProbeDisabled() {
+		return false
+	}
 	if inSameLAN {
 		return false // 已经被认定为同内网，不需要额外探测
 	}

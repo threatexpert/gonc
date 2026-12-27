@@ -560,10 +560,14 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 
 	// 声明本端支持的特性（能力列表），用于和对端协商打洞策略等。老版本不发送这个字段，默认对方不支持这些能力。
 	myInfoForExchange.Caps = []string{
-		CapLANProbe,          // LAN 直连探测能力
-		CapCanonicalLANProbe, // 方向无关的 LANProbeOnly 候选选择
 		CapMultiExitUDPPunch, // 多出口并行UDP打洞能力
 		CapUDPBidiPunch,      // UDP双向确认打洞能力
+	}
+	if !isLANProbeDisabled() {
+		myInfoForExchange.Caps = append(myInfoForExchange.Caps,
+			CapLANProbe,          // LAN 直连探测能力
+			CapCanonicalLANProbe, // 方向无关的 LANProbeOnly 候选选择
+		)
 	}
 
 	if os.Getenv("CAP_MEP_DEBUG") == "0" {
@@ -632,8 +636,9 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 
 	localSupportsMultiExitUDPPunch := hasCap(myInfoForExchange.Caps, CapMultiExitUDPPunch)
 	peerSupportsMultiExitUDPPunch := hasCap(remotePayload.Caps, CapMultiExitUDPPunch)
-	peerSupportsLANProbe := hasCap(remotePayload.Caps, CapLANProbe)
-	peerSupportsCanonicalLANProbe := hasCap(remotePayload.Caps, CapCanonicalLANProbe)
+	localSupportsLANProbe := hasCap(myInfoForExchange.Caps, CapLANProbe)
+	peerSupportsLANProbe := localSupportsLANProbe && hasCap(remotePayload.Caps, CapLANProbe)
+	peerSupportsCanonicalLANProbe := localSupportsLANProbe && hasCap(remotePayload.Caps, CapCanonicalLANProbe)
 	LocalPublicIPv4Count := countUniquePublicIPs(myInfoForExchange.Addresses, "4")
 	LocalPublicIPv6Count := countUniquePublicIPs(myInfoForExchange.Addresses, "6")
 	RemotePublicIPv4Count := countUniquePublicIPs(remotePayload.Addresses, "4")

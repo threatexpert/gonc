@@ -57,3 +57,23 @@ func TestLANProbeSelectionMirrorsLegacyPeerTraversal(t *testing.T) {
 		t.Fatalf("selected candidate does not mirror legacy peer traversal: %+v", selectedA)
 	}
 }
+
+func TestShouldTryLANProbeDisabledByEnv(t *testing.T) {
+	info := &P2PAddressInfo{
+		Network:   "tcp4",
+		LocalLAN:  "192.168.50.124:56602",
+		LocalNAT:  "120.239.67.156:20584",
+		RemoteLAN: "172.16.88.36:32225",
+		RemoteNAT: "183.34.165.45:32225",
+	}
+
+	t.Setenv("GONC_NO_LAN_PROBE", "")
+	if !shouldTryLANProbe(false, 1, info) {
+		t.Fatal("expected LAN probe enabled by default on round 1")
+	}
+
+	t.Setenv("GONC_NO_LAN_PROBE", "1")
+	if shouldTryLANProbe(false, 1, info) {
+		t.Fatal("expected GONC_NO_LAN_PROBE=1 to disable LAN probe")
+	}
+}
