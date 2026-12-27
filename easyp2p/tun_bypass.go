@@ -2,6 +2,7 @@ package easyp2p
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -15,6 +16,19 @@ var (
 	buildBypassTunnelNetwork       = netx.NewInterfaceBypassTunnelNetwork
 	detectBypassNATAddressInfo     = DetectNATAddressInfoContext
 )
+
+func isUsableBypassIPv4DNS(server string) bool {
+	host, _, err := net.SplitHostPort(server)
+	if err != nil {
+		host = strings.Trim(server, "[]")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	return ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() && !netx.IsBenchmarkTUNIP(ip4)
+}
 
 func isBenchmarkTUNAddr(addr string) bool {
 	ipStr := extractIP(addr)
@@ -46,6 +60,38 @@ func hasDirectIPv4Address(addrs []PunchingAddressInfo) bool {
 	return false
 }
 
+func isBenchmarkTUNNetAddr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return netx.IsBenchmarkTUNIP(a.IP)
+	case *net.TCPAddr:
+		return netx.IsBenchmarkTUNIP(a.IP)
+	case *net.IPAddr:
+		return netx.IsBenchmarkTUNIP(a.IP)
+	default:
+		return isBenchmarkTUNAddr(addr.String())
+	}
+}
+
+func stunResultHasBenchmarkTUNIP(r *STUNResult) bool {
+	if r == nil {
+		return false
+	}
+	if isBenchmarkTUNAddr(r.Local) || isBenchmarkTUNAddr(r.Remote) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(r.Err, &opErr) {
+		if isBenchmarkTUNNetAddr(opErr.Addr) || isBenchmarkTUNNetAddr(opErr.Source) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasBenchmarkTUNSTUNError(addresses []PunchingAddressInfo, results []*STUNResult) bool {
 	if hasDirectIPv4Address(addresses) {
 		return false
@@ -54,8 +100,7 @@ func hasBenchmarkTUNSTUNError(addresses []PunchingAddressInfo, results []*STUNRe
 		if r == nil || r.Err == nil || !strings.HasSuffix(r.Network, "4") {
 			continue
 		}
-		msg := r.Err.Error()
-		if strings.Contains(msg, "198.18.") || strings.Contains(msg, "198.19.") {
+		if stunResultHasBenchmarkTUNIP(r) {
 			return true
 		}
 	}
@@ -168,14 +213,27 @@ func maybeBypassVirtualTUN(
 		var physNet *netx.TunnelNetwork
 		var dnsUsed string
 		var err error
+		var explicitIPv4DNS string
+		if explicitDNS, ok := netx.BoundResolverServer(net.DefaultResolver); ok && isUsableBypassIPv4DNS(explicitDNS) {
+			explicitIPv4DNS = explicitDNS
+		}
 		if needDNS {
-			physNet, dnsUsed, err = buildBypassTunnelNetwork(ctx, iface.Name, iface.IP, probeHost, nil)
+			if explicitIPv4DNS != "" {
+				physNet, dnsUsed, err = buildBypassTunnelNetwork(ctx, iface.Name, iface.IP, probeHost, []string{explicitIPv4DNS})
+			}
+			if physNet == nil && ctx.Err() == nil {
+				physNet, dnsUsed, err = buildBypassTunnelNetwork(ctx, iface.Name, iface.IP, probeHost, nil)
+			}
 		} else {
 			b, bErr := netx.InterfaceIPv4Binder(iface.Name)
 			if bErr != nil {
 				err = bErr
 			} else {
-				physNet, err = netx.NewTunnelNetwork(netx.DefaultBypassDNSServers[0], iface.IP.To4().String(), b)
+				defaultDNS := netx.DefaultBypassDNSServers[0]
+				if explicitIPv4DNS != "" {
+					defaultDNS = explicitIPv4DNS
+				}
+				physNet, err = netx.NewTunnelNetwork(defaultDNS, iface.IP.To4().String(), b)
 			}
 		}
 		if err != nil {

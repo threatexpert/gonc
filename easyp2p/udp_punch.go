@@ -54,11 +54,11 @@ func classifyUDPPunchPacket(pkt, base []byte, bidi bool) udpPunchPacketKind {
 // Diagnostics are collected silently and appended only to traversal failures.
 // Send counts measure local writes, not delivery to the peer.
 type udpPunchStats struct {
-	mu                                      sync.Mutex
-	active, exits, readErrors               int
-	sent, failed, bindFailed                int
-	recvPing, recvPong, recvAck, recvOther  int
-	first                                   error
+	mu                                     sync.Mutex
+	active, exits, readErrors              int
+	sent, failed, bindFailed               int
+	recvPing, recvPong, recvAck, recvOther int
+	first                                  error
 }
 
 func (s *udpPunchStats) noteSend(err error) {
@@ -108,7 +108,7 @@ func (s *udpPunchStats) summary() string {
 	out := fmt.Sprintf("sent=%d; failed=%d; bind_failed=%d; receivers=%d; read_exits=%d; read_errors=%d; first_error=%q; recv_ping=%d; recv_pong=%d; recv_ack=%d; recv_other=%d",
 		s.sent, s.failed, s.bindFailed, s.active, s.exits, s.readErrors, first, s.recvPing, s.recvPong, s.recvAck, s.recvOther)
 	if s.recvPing > 0 && s.recvPong == 0 && s.recvAck == 0 {
-		out += "; asymmetric_path=true"
+		out += "; asymmetric_suspect=true"
 	}
 	return out
 }

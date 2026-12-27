@@ -74,16 +74,25 @@ func (c *punchedUDPConn) isSettled() bool {
 }
 
 func (c *punchedUDPConn) Read(b []byte) (int, error) {
+	minControlLen := len(c.base) + 1
+	var scratch []byte
+	if len(b) < minControlLen {
+		scratch = make([]byte, max(minControlLen+1, 32))
+	}
 	for {
-		n, err := c.Conn.Read(b)
+		readBuf := b
+		if scratch != nil {
+			readBuf = scratch
+		}
+		n, err := c.Conn.Read(readBuf)
 		if err != nil {
 			// A repeat can hit the peer's port while it is being rebound.
 			if !c.isSettled() && errors.Is(err, syscall.ECONNREFUSED) {
 				continue
 			}
-			return n, err
+			return 0, err
 		}
-		switch classifyUDPPunchPacket(b[:n], c.base, true) {
+		switch classifyUDPPunchPacket(readBuf[:n], c.base, true) {
 		case udpPunchPacketPing, udpPunchPacketPong:
 			// The peer has not committed yet; keep repeating.
 		case udpPunchPacketAck:
@@ -91,6 +100,9 @@ func (c *punchedUDPConn) Read(b []byte) (int, error) {
 		default:
 			// Peers send application data only after committing.
 			c.settle()
+			if scratch != nil {
+				return copy(b, readBuf[:n]), nil
+			}
 			return n, nil
 		}
 	}

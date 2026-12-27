@@ -260,7 +260,7 @@ func TestUDPPunchBidiAsymmetricFailureReportsDiagnostics(t *testing.T) {
 		got.conn.Close()
 		t.Fatal("asymmetric single-PING must not succeed in bidi mode")
 	}
-	if got.err == nil || !strings.Contains(got.err.Error(), "recv_ping=1") || !strings.Contains(got.err.Error(), "asymmetric_path=true") {
+	if got.err == nil || !strings.Contains(got.err.Error(), "recv_ping=1") || !strings.Contains(got.err.Error(), "asymmetric_suspect=true") {
 		t.Fatalf("expected asymmetric diagnostics in error, got: %v", got.err)
 	}
 }
@@ -279,6 +279,7 @@ func TestValidateNatIPRejectsBenchmarkTUNRange(t *testing.T) {
 }
 
 func TestMaybeBypassVirtualTUNReplacesTUNAndPreservesIPv6AndRelay(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
 	origDiscover := discoverPhysicalIPv4Interfaces
 	origBuild := buildBypassTunnelNetwork
 	origDetect := detectBypassNATAddressInfo
@@ -331,6 +332,7 @@ func TestMaybeBypassVirtualTUNReplacesTUNAndPreservesIPv6AndRelay(t *testing.T) 
 }
 
 func TestMaybeBypassVirtualTUNTriggersOnFakeIPSTUNError(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
 	origDiscover := discoverPhysicalIPv4Interfaces
 	origBuild := buildBypassTunnelNetwork
 	origDetect := detectBypassNATAddressInfo
@@ -353,12 +355,133 @@ func TestMaybeBypassVirtualTUNTriggersOnFakeIPSTUNError(t *testing.T) {
 		}, nil, nil
 	}
 
-	fakeIPErrs := []*STUNResult{
-		{Network: "udp4", Err: errors.New("dial udp4 198.18.0.12:3478: unreachable host")},
+	// Case 1: silent timeout with resolved Fake-IP in Remote.
+	timeoutFakeIP := []*STUNResult{
+		{Network: "udp4", Remote: "198.18.0.12:3478", Err: context.DeadlineExceeded},
 	}
-	got, dev := maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, nil, fakeIPErrs, io.Discard)
+	got, dev := maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, nil, timeoutFakeIP, io.Discard)
 	if dev != "eth0" || len(got) != 1 || got[0].Lan != "192.168.1.10:34567" {
-		t.Fatalf("unexpected Fake-IP recovery: dev=%q got=%+v", dev, got)
+		t.Fatalf("unexpected silent-timeout Fake-IP recovery: dev=%q got=%+v", dev, got)
+	}
+
+	// Case 2: immediate dial error carrying *net.OpError with Fake-IP Addr.
+	dialFakeIP := []*STUNResult{
+		{Network: "udp4", Err: &net.OpError{Op: "dial", Net: "udp4", Addr: &net.UDPAddr{IP: net.IPv4(198, 18, 0, 12), Port: 3478}, Err: errors.New("unreachable host")}},
+	}
+	got, dev = maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, nil, dialFakeIP, io.Discard)
+	if dev != "eth0" || len(got) != 1 {
+		t.Fatalf("unexpected dial-error Fake-IP recovery: dev=%q got=%+v", dev, got)
+	}
+}
+
+func TestMaybeBypassVirtualTUNIgnoresNonBenchmarkIPContaining19818Substring(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
+	origDiscover := discoverPhysicalIPv4Interfaces
+	t.Cleanup(func() { discoverPhysicalIPv4Interfaces = origDiscover })
+	discoverPhysicalIPv4Interfaces = func() []netx.PhysicalInterface {
+		t.Fatal("non-TUN IP 1.198.18.23 must not trigger physical bypass")
+		return nil
+	}
+
+	nonTUNResults := []*STUNResult{
+		{
+			Network: "udp4",
+			Remote:  "1.198.18.23:3478",
+			Err:     &net.OpError{Op: "dial", Net: "udp4", Addr: &net.UDPAddr{IP: net.IPv4(1, 198, 18, 23), Port: 3478}, Err: errors.New("unreachable")},
+		},
+	}
+	got, dev := maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, nil, nonTUNResults, io.Discard)
+	if dev != "" || len(got) != 0 {
+		t.Fatalf("unexpected bypass on normal IP 1.198.18.23: dev=%q got=%+v", dev, got)
+	}
+}
+
+func TestMaybeBypassVirtualTUNRespectsExplicitDNS(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
+	origResolver := net.DefaultResolver
+	origDiscover := discoverPhysicalIPv4Interfaces
+	origBuild := buildBypassTunnelNetwork
+	origDetect := detectBypassNATAddressInfo
+	t.Cleanup(func() {
+		net.DefaultResolver = origResolver
+		discoverPhysicalIPv4Interfaces = origDiscover
+		buildBypassTunnelNetwork = origBuild
+		detectBypassNATAddressInfo = origDetect
+	})
+
+	explicitResolver, err := netx.NewBoundResolver("10.0.0.53:53", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	net.DefaultResolver = explicitResolver
+
+	discoverPhysicalIPv4Interfaces = func() []netx.PhysicalInterface {
+		return []netx.PhysicalInterface{{Name: "WLAN", IP: net.IPv4(172, 16, 88, 36), Index: 7}}
+	}
+	var gotDNSServers []string
+	buildBypassTunnelNetwork = func(ctx context.Context, device string, sourceIP net.IP, probeHost string, dnsServers []string) (*netx.TunnelNetwork, string, error) {
+		gotDNSServers = append([]string(nil), dnsServers...)
+		tn, err := netx.NewTunnelNetwork("10.0.0.53:53", sourceIP.String(), func(syscall.RawConn) error { return nil })
+		return tn, "10.0.0.53:53", err
+	}
+	detectBypassNATAddressInfo = func(ctx context.Context, networks []string, bind string, relayConn *RelayPacketConn, logWriter io.Writer) ([]PunchingAddressInfo, []*STUNResult, error) {
+		return []PunchingAddressInfo{{Network: "udp4", NatType: "easy", Lan: "172.16.88.36:40000", Nat: "183.34.165.45:40000"}}, nil, nil
+	}
+
+	tunAddrs := []PunchingAddressInfo{{Network: "udp4", NatType: "hard", Lan: "198.18.0.1:55819", Nat: "120.239.67.156:20562"}}
+	_, dev := maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, tunAddrs, nil, io.Discard)
+	if dev != "WLAN" {
+		t.Fatalf("dev = %q, want WLAN", dev)
+	}
+	if len(gotDNSServers) != 1 || gotDNSServers[0] != "10.0.0.53:53" {
+		t.Fatalf("bypass ignored explicit -dns; got dnsServers=%v, want [10.0.0.53:53]", gotDNSServers)
+	}
+
+	// Failing explicit IPv4 -dns should try explicit first, then fall back to default public DNS.
+	var attempts [][]string
+	buildBypassTunnelNetwork = func(ctx context.Context, device string, sourceIP net.IP, probeHost string, dnsServers []string) (*netx.TunnelNetwork, string, error) {
+		attempts = append(attempts, append([]string(nil), dnsServers...))
+		if len(dnsServers) > 0 {
+			return nil, "", errors.New("explicit DNS unreachable on physical NIC")
+		}
+		tn, err := netx.NewTunnelNetwork("223.5.5.5:53", sourceIP.String(), func(syscall.RawConn) error { return nil })
+		return tn, "223.5.5.5:53", err
+	}
+	_, dev = maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, tunAddrs, nil, io.Discard)
+	if dev != "WLAN" || len(attempts) != 2 || len(attempts[0]) != 1 || attempts[0][0] != "10.0.0.53:53" || len(attempts[1]) != 0 {
+		t.Fatalf("expected explicit-then-fallback DNS order; dev=%q attempts=%v", dev, attempts)
+	}
+
+	// Loopback and IPv6 -dns cannot be dialed over an IPv4 physical bypass and should use default public DNS directly.
+	for _, nonIPv4OrLoopback := range []string{"127.0.0.1:53", "[2001:4860:4860::8888]:53"} {
+		r, err := netx.NewBoundResolver(nonIPv4OrLoopback, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		net.DefaultResolver = r
+		attempts = nil
+		_, dev = maybeBypassVirtualTUN(context.Background(), []string{"udp4"}, "", nil, tunAddrs, nil, io.Discard)
+		if dev != "WLAN" || len(attempts) != 1 || len(attempts[0]) != 0 {
+			t.Fatalf("-dns %s broke bypass: dev=%q attempts=%v", nonIPv4OrLoopback, dev, attempts)
+		}
+	}
+}
+
+func TestDialTCPRacePreservesOpErrorForFakeIPDetection(t *testing.T) {
+	_, err := netx.DialRace(context.Background(), "tcp4", "stun.example.invalid:80?443", func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, &net.OpError{
+			Op:   "dial",
+			Net:  network,
+			Addr: &net.TCPAddr{IP: net.IPv4(198, 18, 0, 12), Port: 80},
+			Err:  errors.New("unreachable host"),
+		}
+	})
+	if err == nil {
+		t.Fatal("expected DialRace error")
+	}
+	res := &STUNResult{Network: "tcp4", Err: err}
+	if !stunResultHasBenchmarkTUNIP(res) {
+		t.Fatalf("Fake-IP *net.OpError from DialRace was not detected: %v", err)
 	}
 }
 
@@ -530,6 +653,7 @@ func TestUDPPunchBidiServerRSPCommitsSingleWinner(t *testing.T) {
 }
 
 func TestMaybeBypassVirtualTUNFallsBackWhenPhysicalFails(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
 	origDiscover := discoverPhysicalIPv4Interfaces
 	origBuild := buildBypassTunnelNetwork
 	t.Cleanup(func() {
@@ -695,6 +819,7 @@ func TestUDPPunchBidiForceRebindClientPongWakesServer(t *testing.T) {
 }
 
 func TestMaybeBypassVirtualTUNTriggersWithWorkingFallbackRelayAndFakeIPError(t *testing.T) {
+	t.Setenv("GONC_NO_TUN_BYPASS", "")
 	origDiscover := discoverPhysicalIPv4Interfaces
 	origBuild := buildBypassTunnelNetwork
 	origDetect := detectBypassNATAddressInfo
@@ -721,7 +846,7 @@ func TestMaybeBypassVirtualTUNTriggersWithWorkingFallbackRelayAndFakeIPError(t *
 		{Network: "udp4", NatType: "relay", Lan: "198.18.0.1:55819", Nat: "198.51.100.9:9999"},
 	}
 	mixedResults := []*STUNResult{
-		{Network: "udp4", Err: errors.New("write udp4 0.0.0.0:12345->198.18.0.12:3478: unreachable host")},
+		{Network: "udp4", Remote: "198.18.0.12:3478", Err: context.DeadlineExceeded},
 		{Network: "udp4", Local: "198.18.0.1:55819", Nat: "198.51.100.9:9999", Err: nil}, // relay STUN succeeded
 	}
 	fallbackRelay := &RelayPacketConn{FallbackMode: true}
@@ -740,5 +865,31 @@ func TestMaybeBypassVirtualTUNTriggersWithWorkingFallbackRelayAndFakeIPError(t *
 	}
 	if !hasDirect || !hasRelay {
 		t.Fatalf("expected both recovered direct IPv4 and preserved -x2 relay, got %+v", got)
+	}
+}
+
+func TestPunchedUDPConnSmallBufferFiltersControlPackets(t *testing.T) {
+	base := []byte("abcdefgh")
+	_, _, ack := makeUDPPunchPackets(base, true)
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+
+	c := newPunchedUDPConn(p1, base, nil)
+	defer c.Close()
+
+	go func() {
+		_, _ = p2.Write(ack)
+		_, _ = p2.Write([]byte("hello"))
+	}()
+
+	small := make([]byte, 4)
+	n, err := c.Read(small)
+	if err != nil {
+		t.Fatalf("Read with small buffer failed: %v", err)
+	}
+	if string(small[:n]) != "hell" {
+		t.Fatalf("got %q, want %q (control packet leaked or corrupted)", string(small[:n]), "hell")
 	}
 }

@@ -184,6 +184,12 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 		resultNetwork = strings.TrimSuffix(resultNetwork, "4") + "6"
 	}
 	pendingResults := make(map[int]struct{})
+	type dialedEndpoints struct {
+		local  string
+		remote string
+	}
+	var dialedMu sync.Mutex
+	dialedAddrs := make(map[int]dialedEndpoints)
 
 	for i, rawAddr := range STUNServers {
 		scheme := ""
@@ -250,10 +256,22 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 			}
 
 			if err != nil {
-				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN dial failed: %v", err)})
+				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN dial failed: %w", err)})
 				return
 			}
 			defer conn.Close() // Ensure connection is closed when the goroutine finishes
+
+			localStr := ""
+			if conn.LocalAddr() != nil {
+				localStr = conn.LocalAddr().String()
+			}
+			remoteStr := ""
+			if conn.RemoteAddr() != nil {
+				remoteStr = conn.RemoteAddr().String()
+			}
+			dialedMu.Lock()
+			dialedAddrs[index] = dialedEndpoints{local: localStr, remote: remoteStr}
+			dialedMu.Unlock()
 
 			// For TCP connections, set linger to 0 for immediate close
 			if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -262,7 +280,7 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 
 			client, err := stun.NewClient(conn, stun.WithRTO(120*time.Millisecond))
 			if err != nil {
-				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN NewClient failed: %v", err)})
+				sendResult(STUNResult{Index: index, Network: useNetwork, Local: localStr, Remote: remoteStr, Err: fmt.Errorf("STUN NewClient failed: %w", err)})
 				return
 			}
 			defer client.Close() // Ensure client is closed when the goroutine finishes
@@ -298,17 +316,17 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 			})
 
 			if err != nil {
-				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN Do failed: %v", err)})
+				sendResult(STUNResult{Index: index, Network: useNetwork, Local: localStr, Remote: remoteStr, Err: fmt.Errorf("STUN Do failed: %w", err)})
 				return
 			}
 			if callErr != nil {
-				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN response error: %v", callErr)})
+				sendResult(STUNResult{Index: index, Network: useNetwork, Local: localStr, Remote: remoteStr, Err: fmt.Errorf("STUN response error: %w", callErr)})
 				return
 			}
 
 			// Validate the returned NAT IP: reject private IPs and IPs matching the STUN server itself
 			if err := validateNatIP(xorAddr.IP, conn.RemoteAddr()); err != nil {
-				sendResult(STUNResult{Index: index, Network: useNetwork, Err: fmt.Errorf("STUN result invalid from %s: %v", stunAddr, err)})
+				sendResult(STUNResult{Index: index, Network: useNetwork, Local: localStr, Remote: remoteStr, Err: fmt.Errorf("STUN result invalid from %s: %w", stunAddr, err)})
 				return
 			}
 
@@ -343,14 +361,19 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 		select {
 		case <-ctx.Done():
 			// Timeout or cancelled. Process collected results and exit.
+			dialedMu.Lock()
 			for index := range pendingResults {
+				ep := dialedAddrs[index]
 				collectedResults = append(collectedResults, &STUNResult{
 					Index:   index,
 					Network: resultNetwork,
+					Local:   ep.local,
+					Remote:  ep.remote,
 					Elapsed: timeout.Truncate(time.Millisecond),
 					Err:     ctx.Err(),
 				})
 			}
+			dialedMu.Unlock()
 			// Drain the channel to ensure all goroutines can finish (and their defers run).
 			go func() {
 				for range resultsChan {

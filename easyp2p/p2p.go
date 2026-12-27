@@ -1279,6 +1279,9 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 	if round > 0 {
 		err = Mqtt_P2P_Round_Sync(ctx, sessionUid, sessCtx, isClient, round, 25*time.Second, logWriter)
 		if err != nil {
+			if !isSharedUDPConn {
+				_ = uconn.Close()
+			}
 			return nil, false, relayMode, WrapUnRetryable(fmt.Errorf("failed to sync P2P round: %w", err))
 		}
 	}
@@ -1567,7 +1570,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				if randomDstPort {
 					perIP := PunchingRandomPortCount
 					if len(remoteNatIPs) > 1 {
-						perIP = max(PunchingRandomPortCount/len(remoteNatIPs), min(PunchingRandomPortCount, 300))
+						perIP = max(PunchingRandomPortCount/len(remoteNatIPs), min(PunchingRandomPortCount, 400))
 					}
 					randDstPorts := make([][]int, len(remoteNatIPs))
 					for idx := range remoteNatIPs {
@@ -1650,16 +1653,16 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 				go func(c *net.UDPConn, receiver *udpPunchReceiver) {
 					defer sourceReaders.Done()
 					var cWriteMu sync.Mutex
-					var retryTimer *time.Timer
-					var lastReply time.Time
+					var replyTimers []*time.Timer
+					lastReplyAt := make(map[string]time.Time)
 					var replyStopped bool
 					stopReplies := func() {
 						cWriteMu.Lock()
 						replyStopped = true
-						if retryTimer != nil {
-							retryTimer.Stop()
-							retryTimer = nil
+						for _, t := range replyTimers {
+							t.Stop()
 						}
+						replyTimers = nil
 						cWriteMu.Unlock()
 					}
 					defer func() {
@@ -1714,16 +1717,18 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							if !isClient {
 								replyPayload = pingPayload
 							}
+							raddrKey := raddr.String()
 							now := time.Now()
 							cWriteMu.Lock()
-							if !replyStopped && (lastReply.IsZero() || now.Sub(lastReply) >= 100*time.Millisecond) {
-								firstReply := lastReply.IsZero()
-								lastReply = now
+							last := lastReplyAt[raddrKey]
+							if !replyStopped && (last.IsZero() || now.Sub(last) >= 100*time.Millisecond) {
+								firstReply := last.IsZero()
+								lastReplyAt[raddrKey] = now
 								_ = netx.SetUDPTTL(c, 64)
 								_, _ = c.WriteToUDP(replyPayload, raddr)
-								if firstReply && retryTimer == nil {
+								if firstReply {
 									dst := &net.UDPAddr{IP: append(net.IP(nil), raddr.IP...), Port: raddr.Port, Zone: raddr.Zone}
-									retryTimer = time.AfterFunc(150*time.Millisecond, func() {
+									t := time.AfterFunc(150*time.Millisecond, func() {
 										cWriteMu.Lock()
 										defer cWriteMu.Unlock()
 										if replyStopped || ctxStopPunching.Err() != nil || !receiver.active.Load() {
@@ -1732,6 +1737,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 										_ = netx.SetUDPTTL(c, 64)
 										_, _ = c.WriteToUDP(replyPayload, dst)
 									})
+									replyTimers = append(replyTimers, t)
 								}
 							}
 							cWriteMu.Unlock()

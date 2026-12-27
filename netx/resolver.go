@@ -5,12 +5,29 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Linux supplies a distinct control hook so an embedder can identify bootstrap DNS.
 var resolverSocketControl = func(local net.Addr, _ string) socketControl {
 	return LocalAddrControl(local, nil)
+}
+
+var boundResolverServers sync.Map // map[*net.Resolver]string
+
+// BoundResolverServer returns the explicit DNS server address associated with
+// a resolver created by NewBoundResolver, if any.
+func BoundResolverServer(r *net.Resolver) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	v, ok := boundResolverServers.Load(r)
+	if !ok {
+		return "", false
+	}
+	s, _ := v.(string)
+	return s, s != ""
 }
 
 // NewBoundResolver routes only this resolver's DNS sockets through the requested source IP or device.
@@ -40,7 +57,7 @@ func NewBoundResolver(server, source string) (*net.Resolver, error) {
 	if addr, ok := udp.(*net.UDPAddr); ok {
 		tcp = &net.TCPAddr{IP: addr.IP, Zone: addr.Zone}
 	}
-	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		local := udp
 		if strings.HasPrefix(network, "tcp") {
 			local = tcp
@@ -53,5 +70,7 @@ func NewBoundResolver(server, source string) (*net.Resolver, error) {
 			d.Control = resolverSocketControl(local, server)
 		}
 		return d.DialContext(ctx, network, server)
-	}}, nil
+	}}
+	boundResolverServers.Store(r, server)
+	return r, nil
 }

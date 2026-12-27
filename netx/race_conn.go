@@ -103,7 +103,7 @@ func dialTCPRace(ctx context.Context, network, host string, ports []string, dial
 		}
 	}
 
-	return nil, fmt.Errorf("all tcp dials failed: %v", errs)
+	return nil, fmt.Errorf("all tcp dials failed: %w", errors.Join(errs...))
 }
 
 // ==========================================
