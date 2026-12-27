@@ -1201,7 +1201,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			}
 		}
 	}
-	if isClient && !inSameLAN {
+	if isClient {
 		//只有先发包的，适合用小ttl值。
 		ttl = PunchingShortTTL
 		//多出口IP的环境，可能网络稍微复杂，nat的位置可能在更远的跳数
@@ -1209,7 +1209,6 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			ttl = 10
 		}
 	}
-	baseClientTTL := ttl
 	if !inSameLAN && (p2pInfo.LocalNATType != "easy" || p2pInfo.RemoteNATType != "easy") {
 		count = 4 + RPP_TIMEOUT*2
 	} else {
@@ -1250,7 +1249,6 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		//任意一端有relay，ttl还原正常值，也不采用生日悖论打洞
 		relayMode = true
 		ttl = 64
-		baseClientTTL = 64
 		randomSrcPort = false
 		randomDstPort = false
 	}
@@ -1930,24 +1928,16 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			case <-ctxRound.Done():
 				return
 			default:
-				if isClient {
-					ttl = udpPunchClientTTL(baseClientTTL, i, randomSrcPort, randomDstPort, inSameLAN, relayMode)
-				}
 				if i < 3 {
 					//前面几次用普通方式打洞
 					sendPing(i)
 				} else {
-					if randomSrcPort {
-						if isClient && i == 3 && !inSameLAN && !relayMode && os.Getenv("BIPA_DEBUG") != "1" {
-							// 此时 Server 已在 t=2s 开洞；进 RSP 前先用主 socket 补发一包 TTL=64 PING，
-							// 若对端为 Address-Restricted / Full-Cone 可直接秒连，免去随机端口碰撞。
-							_ = writeBuconnWithTTL(pingPayload, remoteUDPAddr, 64)
-							for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
-								if altUA, err := net.ResolveUDPAddr(network, altAddr); err == nil {
-									_ = writeBuconnWithTTL(pingPayload, altUA, 64)
-								}
-							}
+					if isClient {
+						if ttl < 64 {
+							ttl = min(ttl+2, 64)
 						}
+					}
+					if randomSrcPort {
 						sendRSPPing(RPP_TIMEOUT * time.Second)
 					} else if randomDstPort {
 						batchStart := time.Now()

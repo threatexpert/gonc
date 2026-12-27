@@ -244,7 +244,7 @@ func testUDPPunchRetainsEarlierBatch(t *testing.T, role string) {
 		}
 		return ports
 	}
-	firstTTL, secondTTL := "10", "64"
+	firstTTL, secondTTL := "7", "9"
 	if role == "S" {
 		firstTTL, secondTTL = "64", "64"
 	}
@@ -654,51 +654,6 @@ func TestCreateUDPConnFromAddrReuseFallbackDiagnostics(t *testing.T) {
 			t.Fatalf("missing fallback failure log: %q", logs.String())
 		}
 	})
-}
-
-func TestUDPPunchClientTTLProgression(t *testing.T) {
-	// easy-vs-easy: 5 -> 8 -> 12 -> 64 -> 64
-	wantEasy := []int{5, 8, 12, 64, 64, 64}
-	for i, want := range wantEasy {
-		if got := udpPunchClientTTL(5, i, false, false, false, false); got != want {
-			t.Fatalf("easy step %d: got %d, want %d", i, got, want)
-		}
-	}
-
-	// RSP (hard/symm client): 5 -> 8 -> 12 -> 10 (batch 1) -> 64 (batch 2+)
-	wantRSP := []int{5, 8, 12, 10, 64, 64}
-	for i, want := range wantRSP {
-		if got := udpPunchClientTTL(5, i, true, false, false, false); got != want {
-			t.Fatalf("RSP step %d: got %d, want %d", i, got, want)
-		}
-	}
-
-	// RDP (hard/symm client vs hard/symm server): 5 -> 8 -> 12 -> 10 (batch 1 before peer opens RSP at t=5s) -> 64 (batch 2+)
-	wantRDP := []int{5, 8, 12, 10, 64, 64}
-	for i, want := range wantRDP {
-		if got := udpPunchClientTTL(5, i, false, true, false, false); got != want {
-			t.Fatalf("RDP step %d: got %d, want %d", i, got, want)
-		}
-	}
-
-	// Explicit larger baseTTL is never lowered.
-	if got := udpPunchClientTTL(15, 0, true, false, false, false); got != 15 {
-		t.Fatalf("custom baseTTL=15 step 0: got %d, want 15", got)
-	}
-	if got := udpPunchClientTTL(15, 3, true, false, false, false); got != 15 {
-		t.Fatalf("custom baseTTL=15 RSP batch 1: got %d, want 15", got)
-	}
-	if got := udpPunchClientTTL(15, 4, true, false, false, false); got != 64 {
-		t.Fatalf("custom baseTTL=15 RSP batch 2: got %d, want 64", got)
-	}
-
-	// Same LAN and relay always use full TTL=64.
-	if got := udpPunchClientTTL(5, 0, false, false, true, false); got != 64 {
-		t.Fatalf("same LAN step 0: got %d, want 64", got)
-	}
-	if got := udpPunchClientTTL(5, 0, false, false, false, true); got != 64 {
-		t.Fatalf("relay step 0: got %d, want 64", got)
-	}
 }
 
 func TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches(t *testing.T) {

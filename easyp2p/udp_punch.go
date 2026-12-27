@@ -19,33 +19,6 @@ var (
 	udpPunchPaceDelay = 10 * time.Millisecond
 )
 
-// udpPunchClientTTL computes the Client-side IP_TTL for step i (0-indexed).
-// Short TTL is only useful before the Server wakes up at t=2s (and during the
-// first RSP/RDP batch at t=3s to open local CGNAT before the peer opens its
-// random ports at t=5s). Once the peer's ports are open, full TTL=64 is used
-// so packets survive deep cross-ISP / multi-hop paths.
-func udpPunchClientTTL(baseTTL, step int, randomSrcPort, randomDstPort, inSameLAN, relayMode bool) int {
-	if inSameLAN || relayMode || baseTTL >= 64 {
-		return 64
-	}
-	switch step {
-	case 0:
-		return baseTTL
-	case 1:
-		return max(baseTTL, 8)
-	case 2:
-		return max(baseTTL, 12)
-	case 3:
-		if randomSrcPort || randomDstPort {
-			return max(baseTTL, 10)
-		}
-		// Direct easy-vs-easy probes must reach the peer end-to-end once Server opens at t=2s.
-		return 64
-	default:
-		return 64
-	}
-}
-
 func udpRDPBatchWait(target, elapsed time.Duration) time.Duration {
 	if elapsed >= target {
 		return 0

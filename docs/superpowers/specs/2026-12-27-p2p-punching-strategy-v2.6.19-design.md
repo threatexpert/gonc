@@ -4,33 +4,20 @@
 
 在跨运营商、双层 NAT、移动 4G/5G CGNAT 等真实公网环境下，原有 P2P 打洞存在以下几类隐蔽缺陷：
 
-1. **UDP `easy vs easy` / `hard` 客户端 TTL 始终过低**：Client 端短 TTL 按前 3 秒保持初始值、之后步长 +2 递增，在 `easy vs easy` 的 8 秒轮次内最高仅增至 `15`（从未升至 `64`），跨运营商多跳链路中 Client 包在中途过期；RSP/RDP 轮次中 Client 批次 TTL 也停留在 `7 ~ 13`，难以穿透深层网络。
-2. **TCP `hard/symm (RSP)` vs `easy (RDP)` 抢跑错相**：公网 TCP 打洞端口约定 `+100`，Passive（`easy`，RDP）需等待 `activeDialDelay = 2s` 才开门发包；但 Active（`hard/symm`，RSP）在发出首个试探连接后仅等待 `1.5s`（且首包若提前收到 RST 失败还会通过 `<-done` 直接跳过等待），导致第 1 轮 600~800 个 RSP SYN 提前 0.5~2 秒撞在 Passive 未开启的 NAT 上，并且因为双方单连接超时均为 `6s`，三轮全部错相，总是第 1 轮全灭、第 2 轮勉强踩中 Passive 第 1 轮最后 `0.5s` 尾巴才建连。
-3. **600 并发突发无节拍**：UDP 与 TCP 的随机端口碰撞在 1ms 内瞬发 600 个包/连接，易触发家用路由器、光猫或运营商 CGNAT 的微突发丢包与 SYN Flood 限速；同时 UDP RDP 多批次之间未做目标端口去重。
-4. **公网 TCP `easy vs easy` 失败后拖延过久**：直连失败后仍打满 3 轮随机端口，拉长了切换到 UDP 轮次的等待时间。
+1. **TCP `hard/symm (RSP)` vs `easy (RDP)` 抢跑错相**：公网 TCP 打洞端口约定 `+100`，Passive（`easy`，RDP）需等待 `activeDialDelay = 2s` 才开门发包；但 Active（`hard/symm`，RSP）在发出首个试探连接后仅等待 `1.5s`（且首包若提前收到 RST 失败还会通过 `<-done` 直接跳过等待），导致第 1 轮 600~800 个 RSP SYN 提前 0.5~2 秒撞在 Passive 未开启的 NAT 上，并且因为双方单连接超时均为 `6s`，三轮全部错相，总是第 1 轮全灭、第 2 轮勉强踩中 Passive 第 1 轮最后 `0.5s` 尾巴才建连。
+2. **600 并发突发无节拍**：UDP 与 TCP 的随机端口碰撞在 1ms 内瞬发 600 个包/连接，易触发家用路由器、光猫或运营商 CGNAT 的微突发丢包与 SYN Flood 限速；同时 UDP RDP 多批次之间未做目标端口去重。
+3. **公网 TCP `easy vs easy` 失败后拖延过久**：直连失败后仍打满 3 轮随机端口，拉长了切换到 UDP 轮次的等待时间。
 
-本次优化在**零线协议变更、100% 向后兼容旧版 `gonc`** 的前提下，统一修复上述问题并将版本升级至 `v2.6.19`。
+本次优化在**零线协议变更、100% 向后兼容旧版 `gonc`** 的前提下，统一修复上述问题并将版本升级至 `v2.6.19`。UDP 客户端短 TTL 策略不在本次优化中调整，沿用双向确认打洞（`19b3cc9`）以来的递增逻辑，与 `v2.6.17` 的实际差异见第 1 节。
 
 ---
 
 ## 修改详情
 
-### 1. UDP 客户端短 TTL 演进策略重构
+### 1. UDP 客户端短 TTL 策略（递增）
 
-- **涉及文件**：`easyp2p/udp_punch.go`（`udpPunchClientTTL`）、`easyp2p/p2p.go`
-- **设计原则**：短 TTL 仅在 Server 尚未开洞（`t < 2s`）以及 RSP 首批开本地 CGNAT 映射时有意义；一旦 Server 在 `t = 2s` 完成开洞，应尽快切到全量 `TTL=64` 确保穿透多跳跨网路径。
-- **新策略**：
-  - **同局域网（`inSameLAN`）、Relay 模式，或初始 `baseTTL >= 64`**：全程固定 `TTL = 64`。
-  - **`easy vs easy`**：
-    - `step 0 (t=0s)`：`baseTTL`（默认 `5`；多公网 IPv4 出口时默认 `10`）
-    - `step 1 (t=1s)`：`max(baseTTL, 8)`
-    - `step 2 (t=2s)`：`max(baseTTL, 12)`
-    - `step 3+ (t>=3s)`：**`64`**
-  - **`RSP`（`randomSrcPort`）与 `RDP`（`randomDstPort`，双非 `easy` 时 Client 走 RDP、Server 在 `t=5s` 开 RSP）**：
-    - `step 0 ~ 2 (t=0..2s)`：`baseTTL` → `max(baseTTL, 8)` → `max(baseTTL, 12)`
-    - **进入 `step 3 (t=3s)` 的 RSP 第 1 批之前**（未设置 `BIPA_DEBUG=1` 时）：先在主 socket 上向远端主地址及 `RemoteUDP4NATAlternative` 补发 1 轮 **`TTL=64`** 探测包；若对端为 Address-Restricted / Full-Cone，可直接秒连，省去随机端口碰撞。
-    - `step 3`（RSP / RDP 第 1 批）：`max(baseTTL, 10)`
-    - `step 4+`（第 2 批及之后）：**`64`**
+- Client 初始 `ttl = PunchingShortTTL`（默认 `5`，多公网 IPv4 出口默认 `10`），前 3 次 PING 保持初始值，之后每次 PING 或每批随机端口探测前按 `min(ttl+2, 64)` 递增；Relay 模式与 Server 角色固定 `64`。
+- **与 `v2.6.17` 的差异**：`v2.6.17` 的普通 PING（`easy vs easy`、同局域网）只在日志中显示递增值，socket 实际一直使用初始 TTL；自 `19b3cc9` 起，`sendPing` 会把递增值真正设置到 socket（默认依次为 `5, 5, 5, 7, 9, 11, 13, 15`）。随机端口批次（RSP / RDP）的 TTL 与 `v2.6.17` 一致。
 
 ### 2. UDP 与 TCP 并发突发微节拍（Micro-pacing）
 
@@ -86,8 +73,8 @@
 
 ## 兼容性与测试覆盖
 
-- **向后兼容**：不修改任何 MQTT 信令、能力位或 UDP/TCP 握手报文格式；与旧版对端互通时，新 TTL 曲线、微节拍与 `2800ms` 相位等待均可直接生效。
+- **向后兼容**：不修改任何 MQTT 信令、能力位或 UDP/TCP 握手报文格式；与旧版对端互通时，微节拍与 `2800ms` 相位等待均可直接生效。
 - **同局域网行为不变**：`inSameLAN == true` 时 `activeDialDelay == 0` 且不进入 `randomSrcPort` / `randomDstPort`。
 - **新增 / 更新单元测试**：
-  - `easyp2p/udp_punch_test.go`：`TestUDPPunchClientTTLProgression`、`TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches`、`TestTCPRandomPunchMaxRounds`、`TestPaceUDPPunchBurstCancelsPromptly`、`TestUDPPunchRetainsEarlierBatchAndPreservesLogs`
+  - `easyp2p/udp_punch_test.go`：`TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches`、`TestTCPRandomPunchMaxRounds`、`TestPaceUDPPunchBurstCancelsPromptly`、`TestUDPRDPBatchWaitAbsorbsPacingDuration`、`TestUDPPunchRetainsEarlierBatchAndPreservesLogs`
   - `easyp2p/p2p_tcp_delay_test.go`：`TestTCPRSPBurstDelayFollowsPassiveStagger`
