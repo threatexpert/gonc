@@ -94,6 +94,16 @@ func TestTCPUnsynchronizedSameLANRetryInterval(t *testing.T) {
 	}
 }
 
+func TestTCPRSPBurstDelayFollowsPassiveStagger(t *testing.T) {
+	passiveDelay := tcpActiveDialDelay(false, false, false)
+	if tcpRSPBurstDelay <= passiveDelay {
+		t.Fatalf("tcpRSPBurstDelay (%s) must be greater than passive stagger (%s)", tcpRSPBurstDelay, passiveDelay)
+	}
+	if tcpRSPBurstDelay != 2800*time.Millisecond {
+		t.Fatalf("tcpRSPBurstDelay = %s, want 2800ms", tcpRSPBurstDelay)
+	}
+}
+
 func TestTCPTraversalErrorGracePeriod(t *testing.T) {
 	if tcpTraversalErrorGracePeriod != time.Second {
 		t.Fatalf("TCP traversal error grace = %s, want 1s", tcpTraversalErrorGracePeriod)

@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	VERSION = "v2.6.18"
+	VERSION = "v2.6.19"
 )
 
 type AppNetcatConfig struct {

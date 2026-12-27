@@ -3,11 +3,99 @@ package easyp2p
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
+	mathrand "math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/threatexpert/gonc/v2/netx"
 )
+
+var (
+	udpPunchPaceBatch = 25
+	udpPunchPaceDelay = 10 * time.Millisecond
+)
+
+// udpPunchClientTTL computes the Client-side IP_TTL for step i (0-indexed).
+// Short TTL is only useful before the Server wakes up at t=2s (and during the
+// first RSP batch to open local CGNAT without hitting the peer's firewall).
+// Once the Server has opened its NAT, full TTL=64 is used so packets survive
+// deep cross-ISP / multi-hop paths.
+func udpPunchClientTTL(baseTTL, step int, randomSrcPort, randomDstPort, inSameLAN, relayMode bool) int {
+	if inSameLAN || relayMode || baseTTL >= 64 {
+		return 64
+	}
+	switch step {
+	case 0:
+		return baseTTL
+	case 1:
+		return max(baseTTL, 8)
+	case 2:
+		return max(baseTTL, 12)
+	case 3:
+		if randomSrcPort {
+			return max(baseTTL, 10)
+		}
+		// Direct easy-vs-easy and RDP batches must reach the peer end-to-end.
+		return 64
+	default:
+		return 64
+	}
+}
+
+func paceUDPPunchBurst(ctx context.Context, sent int) bool {
+	if udpPunchPaceBatch <= 0 || udpPunchPaceDelay <= 0 {
+		return ctx.Err() == nil
+	}
+	if sent > 0 && sent%udpPunchPaceBatch == 0 {
+		return netx.WaitContext(ctx, udpPunchPaceDelay) == nil
+	}
+	return ctx.Err() == nil
+}
+
+func generateUniqueRandomPorts(count int, used map[int]struct{}) []int {
+	const (
+		minPort   = 1024
+		maxPort   = 65535
+		portRange = maxPort - minPort
+	)
+	if count <= 0 {
+		return nil
+	}
+	if used == nil {
+		return generateRandomPorts(count)
+	}
+	if count > portRange {
+		count = portRange
+	}
+	if len(used)+count > portRange {
+		clear(used)
+	}
+	var seed int64
+	if err := binary.Read(rand.Reader, binary.BigEndian, &seed); err != nil {
+		seed = time.Now().UnixNano()
+	}
+	r := mathrand.New(mathrand.NewSource(seed))
+	ports := make([]int, 0, count)
+	for len(ports) < count {
+		port := minPort + r.Intn(portRange)
+		if _, exists := used[port]; !exists {
+			used[port] = struct{}{}
+			ports = append(ports, port)
+		}
+	}
+	return ports
+}
+
+func tcpRandomPunchMaxRounds(inSameLAN bool, localNATType, remoteNATType string) int {
+	if !inSameLAN && localNATType == "easy" && remoteNATType == "easy" {
+		return 2
+	}
+	return 3
+}
 
 type udpPunchPacketKind uint8
 

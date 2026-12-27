@@ -244,7 +244,7 @@ func testUDPPunchRetainsEarlierBatch(t *testing.T, role string) {
 		}
 		return ports
 	}
-	firstTTL, secondTTL := "7", "9"
+	firstTTL, secondTTL := "10", "64"
 	if role == "S" {
 		firstTTL, secondTTL = "64", "64"
 	}
@@ -654,4 +654,88 @@ func TestCreateUDPConnFromAddrReuseFallbackDiagnostics(t *testing.T) {
 			t.Fatalf("missing fallback failure log: %q", logs.String())
 		}
 	})
+}
+
+func TestUDPPunchClientTTLProgression(t *testing.T) {
+	// easy-vs-easy: 5 -> 8 -> 12 -> 64 -> 64
+	wantEasy := []int{5, 8, 12, 64, 64, 64}
+	for i, want := range wantEasy {
+		if got := udpPunchClientTTL(5, i, false, false, false, false); got != want {
+			t.Fatalf("easy step %d: got %d, want %d", i, got, want)
+		}
+	}
+
+	// RSP (hard/symm client): 5 -> 8 -> 12 -> 10 (batch 1) -> 64 (batch 2+)
+	wantRSP := []int{5, 8, 12, 10, 64, 64}
+	for i, want := range wantRSP {
+		if got := udpPunchClientTTL(5, i, true, false, false, false); got != want {
+			t.Fatalf("RSP step %d: got %d, want %d", i, got, want)
+		}
+	}
+
+	// RDP (hard client vs symm/hard server): 5 -> 8 -> 12 -> 64 (batch 1+)
+	wantRDP := []int{5, 8, 12, 64, 64}
+	for i, want := range wantRDP {
+		if got := udpPunchClientTTL(5, i, false, true, false, false); got != want {
+			t.Fatalf("RDP step %d: got %d, want %d", i, got, want)
+		}
+	}
+
+	// Explicit larger baseTTL is never lowered.
+	if got := udpPunchClientTTL(15, 0, true, false, false, false); got != 15 {
+		t.Fatalf("custom baseTTL=15 step 0: got %d, want 15", got)
+	}
+	if got := udpPunchClientTTL(15, 3, true, false, false, false); got != 15 {
+		t.Fatalf("custom baseTTL=15 RSP batch 1: got %d, want 15", got)
+	}
+	if got := udpPunchClientTTL(15, 4, true, false, false, false); got != 64 {
+		t.Fatalf("custom baseTTL=15 RSP batch 2: got %d, want 64", got)
+	}
+
+	// Same LAN and relay always use full TTL=64.
+	if got := udpPunchClientTTL(5, 0, false, false, true, false); got != 64 {
+		t.Fatalf("same LAN step 0: got %d, want 64", got)
+	}
+	if got := udpPunchClientTTL(5, 0, false, false, false, true); got != 64 {
+		t.Fatalf("relay step 0: got %d, want 64", got)
+	}
+}
+
+func TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches(t *testing.T) {
+	used := map[int]struct{}{52694: {}}
+	seen := map[int]struct{}{52694: {}}
+	for batch := 0; batch < 4; batch++ {
+		ports := generateUniqueRandomPorts(600, used)
+		if len(ports) != 600 {
+			t.Fatalf("batch %d len = %d, want 600", batch, len(ports))
+		}
+		for _, p := range ports {
+			if p < 1024 || p >= 65535 {
+				t.Fatalf("port %d out of range", p)
+			}
+			if _, dup := seen[p]; dup {
+				t.Fatalf("batch %d returned duplicate port %d", batch, p)
+			}
+			seen[p] = struct{}{}
+		}
+	}
+}
+
+func TestTCPRandomPunchMaxRounds(t *testing.T) {
+	if got := tcpRandomPunchMaxRounds(false, "easy", "easy"); got != 2 {
+		t.Fatalf("WAN easy-vs-easy max rounds = %d, want 2", got)
+	}
+	for _, tc := range [][2]string{{"easy", "hard"}, {"hard", "easy"}, {"hard", "hard"}, {"easy", "symm"}} {
+		if got := tcpRandomPunchMaxRounds(false, tc[0], tc[1]); got != 3 {
+			t.Fatalf("%s vs %s max rounds = %d, want 3", tc[0], tc[1], got)
+		}
+	}
+}
+
+func TestPaceUDPPunchBurstCancelsPromptly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if paceUDPPunchBurst(ctx, udpPunchPaceBatch) {
+		t.Fatal("expected canceled context to stop burst pacing")
+	}
 }

@@ -1196,7 +1196,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			}
 		}
 	}
-	if isClient {
+	if isClient && !inSameLAN {
 		//只有先发包的，适合用小ttl值。
 		ttl = PunchingShortTTL
 		//多出口IP的环境，可能网络稍微复杂，nat的位置可能在更远的跳数
@@ -1204,6 +1204,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			ttl = 10
 		}
 	}
+	baseClientTTL := ttl
 	if !inSameLAN && (p2pInfo.LocalNATType != "easy" || p2pInfo.RemoteNATType != "easy") {
 		count = 4 + RPP_TIMEOUT*2
 	} else {
@@ -1244,6 +1245,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		//任意一端有relay，ttl还原正常值，也不采用生日悖论打洞
 		relayMode = true
 		ttl = 64
+		baseClientTTL = 64
 		randomSrcPort = false
 		randomDstPort = false
 	}
@@ -1551,6 +1553,26 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			return true
 		}
 
+		usedDstPorts := make(map[string]map[int]struct{})
+		recordUsedDstPort := func(addr string) {
+			ip, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port <= 0 {
+				return
+			}
+			if usedDstPorts[ip] == nil {
+				usedDstPorts[ip] = make(map[int]struct{})
+			}
+			usedDstPorts[ip][port] = struct{}{}
+		}
+		recordUsedDstPort(remoteAddr)
+		for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
+			recordUsedDstPort(altAddr)
+		}
+
 		sendRDPPing := func() bool {
 			remoteNatIP, _, _ := net.SplitHostPort(remoteAddr)
 			// [新增] 收集所有远端IP（包括alternatives）
@@ -1573,11 +1595,15 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						perIP = max(PunchingRandomPortCount/len(remoteNatIPs), min(PunchingRandomPortCount, 400))
 					}
 					randDstPorts := make([][]int, len(remoteNatIPs))
-					for idx := range remoteNatIPs {
-						randDstPorts[idx] = generateRandomPorts(perIP)
+					for idx, rIP := range remoteNatIPs {
+						if usedDstPorts[rIP] == nil {
+							usedDstPorts[rIP] = make(map[int]struct{})
+						}
+						randDstPorts[idx] = generateUniqueRandomPorts(perIP, usedDstPorts[rIP])
 					}
 					totalSent := perIP * len(remoteNatIPs)
 					p2pLogf(logWriter, "  ↑ Sending Random Dst Ports hole-punching packets to %d IP. TTL=%d; total=%d\n", len(remoteNatIPs), ttl, totalSent)
+					burstSent := 0
 					for i := 0; i < perIP; i++ {
 						if ctxStopPunching.Err() != nil {
 							break
@@ -1589,6 +1615,10 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 								err = writeBuconnWithTTL(pingPayload, peerAddr, ttl)
 							}
 							punchStats.noteSend(err)
+							burstSent++
+							if !paceUDPPunchBurst(ctxStopPunching, burstSent) {
+								return true
+							}
 						}
 					}
 				}
@@ -1780,6 +1810,9 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						}
 					}
 				}(conn, receiver)
+				if !paceUDPPunchBurst(ctxStopPunching, bound) {
+					break
+				}
 			}
 
 			// Keep the batch cadence, but let earlier receivers live for the round.
@@ -1892,16 +1925,24 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			case <-ctxRound.Done():
 				return
 			default:
+				if isClient {
+					ttl = udpPunchClientTTL(baseClientTTL, i, randomSrcPort, randomDstPort, inSameLAN, relayMode)
+				}
 				if i < 3 {
 					//前面几次用普通方式打洞
 					sendPing(i)
 				} else {
-					if isClient {
-						if ttl < 64 {
-							ttl = min(ttl+2, 64)
-						}
-					}
 					if randomSrcPort {
+						if isClient && i == 3 && !inSameLAN && !relayMode {
+							// 此时 Server 已在 t=2s 开洞；进 RSP 前先用主 socket 补发一包 TTL=64 PING，
+							// 若对端为 Address-Restricted / Full-Cone 可直接秒连，免去随机端口碰撞。
+							_ = writeBuconnWithTTL(pingPayload, remoteUDPAddr, 64)
+							for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
+								if altUA, err := net.ResolveUDPAddr(network, altAddr); err == nil {
+									_ = writeBuconnWithTTL(pingPayload, altUA, 64)
+								}
+							}
+						}
 						sendRSPPing(RPP_TIMEOUT * time.Second)
 					} else if randomDstPort {
 						sendRDPPing()
@@ -2195,6 +2236,12 @@ func tcpActiveDialDelay(isClient, inSameLAN, lanProbeOnly bool) time.Duration {
 	}
 	return 2 * time.Second
 }
+
+// tcpRSPBurstDelay is how long Active (hard/symm, RSP) waits after its initial
+// single-port probe before launching the concurrent RSP burst. It must be
+// strictly greater than Passive's 2s activeDialDelay so Passive (easy, RDP)
+// opens its shifted (+100) port and RDP NAT mappings before RSP SYNs arrive.
+const tcpRSPBurstDelay = 2800 * time.Millisecond
 
 const tcpUnsynchronizedSameLANRetryInterval = 250 * time.Millisecond
 
@@ -2664,7 +2711,8 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			}
 		}
 
-		for i := 0; i < 3 && (randomDstPort || randomSrcPort); i++ {
+		maxRandomRounds := tcpRandomPunchMaxRounds(inSameLAN, p2pInfo.LocalNATType, p2pInfo.RemoteNATType)
+		for i := 0; i < maxRandomRounds && (randomDstPort || randomSrcPort); i++ {
 			select {
 			case <-attemptCtx.Done():
 				return
@@ -2675,6 +2723,7 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			if randomDstPort {
 				randDstPorts := generateRandomPorts(PunchingRandomPortCount)
 				p2pLogf(logWriter, "  ↑ Trying %d Random Destination Ports concurrently...\n", len(randDstPorts))
+				burstSent := 0
 				for _, port := range randDstPorts {
 					if port == origRemotePortInt {
 						//避开原来与STUN通讯的端口
@@ -2687,6 +2736,10 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						wg.Add(1)
 						targetAddr := net.JoinHostPort(remoteIP, strconv.Itoa(port))
 						go tryConnect(targetAddr, localAddr, true, timeoutPerconn, isClient, "RDP")
+						burstSent++
+						if !paceUDPPunchBurst(attemptCtx, burstSent) {
+							return
+						}
 					}
 				}
 			}
@@ -2695,6 +2748,7 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			if randomSrcPort {
 				randSrcPorts := generateRandomPorts(PunchingRandomPortCount)
 				p2pLogf(logWriter, "  ↑ Trying %d Random Source Ports concurrently...\n", PunchingRandomPortCount)
+				burstSent := 0
 				for _, port := range randSrcPorts {
 					if port == origLocalPort {
 						//避开原来与STUN通讯的端口
@@ -2711,25 +2765,21 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						return
 					case workerChan <- struct{}{}: // Acquire worker slot
 						if !triedDirectDial {
-							//第一个连接EASY目标可以稍等一下，万一对方没NAT没防火墙，是可以直接成功了，就不用并发打洞
+							// 第一个连接 EASY 目标先单独试探：若对端是公网/无防火墙可直接成功（触发 attemptCtx 取消立即退出）；
+							// 否则即使首包提前失败也不抢跑，等到 tcpRSPBurstDelay（晚于 Passive 2s 开门发 RDP）再并发 RSP。
 							triedDirectDial = true
 							wg.Add(1)
-							done := make(chan struct{})
-							go func() {
-								defer close(done)
-								tryConnect(remoteAddr, newLocalAddr, false, timeoutPerconn, isClient, "dial")
-							}()
-							select {
-							case <-done:
-								// tryConnect 提前完成了，不等待了
-							case <-attemptCtx.Done():
+							go tryConnect(remoteAddr, newLocalAddr, false, timeoutPerconn, isClient, "dial")
+							if err := netx.WaitContext(attemptCtx, tcpRSPBurstDelay); err != nil {
 								return
-							case <-time.After(1500 * time.Millisecond):
-								// 超时了，还没结束，那我们继续
 							}
 						} else {
 							wg.Add(1)
 							go tryConnect(remoteAddr, newLocalAddr, false, timeoutPerconn, isClient, "RSP")
+							burstSent++
+							if !paceUDPPunchBurst(attemptCtx, burstSent) {
+								return
+							}
 						}
 					}
 				}
