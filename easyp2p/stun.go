@@ -83,6 +83,16 @@ func validateNatIP(natIP net.IP, remoteAddr net.Addr) error {
 	return nil
 }
 
+// validateNatIPFamily rejects an address the peer could not use on network.
+// A TUN proxy can carry IPv6 STUN out over IPv4, giving udp6 an IPv4 address;
+// the peer then fails that round at once while this side waits to sync it.
+func validateNatIPFamily(network string, natIP net.IP) error {
+	if strings.HasSuffix(network, "6") == (natIP.To4() != nil) {
+		return fmt.Errorf("NAT IP %s does not match network %s", natIP, network)
+	}
+	return nil
+}
+
 // GetPublicIPs attempts to discover public IP addresses using STUN servers.
 // It collects as many unique NAT IP addresses (by IP address only, ignoring port)
 // as possible within the specified timeout, and returns all results (unique successful ones and errors).
@@ -324,8 +334,13 @@ func getPublicIPs(parentCtx context.Context, network string, binding netx.LocalB
 				return
 			}
 
-			// Validate the returned NAT IP: reject private IPs and IPs matching the STUN server itself
-			if err := validateNatIP(xorAddr.IP, conn.RemoteAddr()); err != nil {
+			// Validate the returned NAT IP: reject private IPs, IPs matching the STUN server itself,
+			// and IPs of the wrong address family
+			err = validateNatIP(xorAddr.IP, conn.RemoteAddr())
+			if err == nil {
+				err = validateNatIPFamily(useNetwork, xorAddr.IP)
+			}
+			if err != nil {
 				sendResult(STUNResult{Index: index, Network: useNetwork, Local: localStr, Remote: remoteStr, Err: fmt.Errorf("STUN result invalid from %s: %w", stunAddr, err)})
 				return
 			}

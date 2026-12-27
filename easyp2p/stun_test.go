@@ -188,6 +188,96 @@ func TestNATDiscoveryContextCancellationPropagates(t *testing.T) {
 	})
 }
 
+// A TUN proxy can carry IPv6 STUN out over IPv4. The peer cannot use such an
+// address, so it must never become a candidate.
+func TestDetectNATAddressInfoDropsWrongFamily(t *testing.T) {
+	originalServers := STUNServers
+	t.Cleanup(func() { STUNServers = originalServers })
+
+	for _, tc := range []struct {
+		network, host, mapped string
+		want                  bool
+	}{
+		{"udp6", "::1", "203.0.113.86", false},
+		{"udp6", "::1", "2001:db8::86", true},
+		{"udp4", "127.0.0.1", "2001:db8::86", false},
+		{"udp4", "127.0.0.1", "203.0.113.86", true},
+		{"tcp6", "::1", "203.0.113.86", false},
+		{"tcp6", "::1", "2001:db8::86", true},
+	} {
+		t.Run(tc.network+" "+tc.mapped, func(t *testing.T) {
+			reply := func(raw []byte) []byte {
+				request := &pionstun.Message{Raw: raw}
+				if request.Decode() != nil {
+					return nil
+				}
+				return pionstun.MustBuild(
+					pionstun.NewTransactionIDSetter(request.TransactionID),
+					pionstun.BindingSuccess,
+					&pionstun.XORMappedAddress{IP: net.ParseIP(tc.mapped), Port: 45678},
+				).Raw
+			}
+			listenAddr := net.JoinHostPort(tc.host, "0")
+			if strings.HasPrefix(tc.network, "udp") {
+				server, err := net.ListenPacket(tc.network, listenAddr)
+				if err != nil {
+					t.Skipf("%s loopback unavailable: %v", tc.network, err)
+				}
+				defer server.Close()
+				STUNServers = []string{"udp://" + server.LocalAddr().String()}
+				go func() {
+					buf := make([]byte, 1500)
+					for {
+						n, from, err := server.ReadFrom(buf)
+						if err != nil {
+							return
+						}
+						_, _ = server.WriteTo(reply(buf[:n]), from)
+					}
+				}()
+			} else {
+				server, err := net.Listen(tc.network, listenAddr)
+				if err != nil {
+					t.Skipf("%s loopback unavailable: %v", tc.network, err)
+				}
+				defer server.Close()
+				STUNServers = []string{"tcp://" + server.Addr().String()}
+				go func() {
+					conn, err := server.Accept()
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					buf := make([]byte, 1500)
+					n, err := conn.Read(buf)
+					if err != nil {
+						return
+					}
+					_, _ = conn.Write(reply(buf[:n]))
+					_, _ = conn.Read(buf) // wait for the client to close
+				}()
+			}
+
+			addrs, results, _ := DetectNATAddressInfoContext(context.Background(), []string{tc.network}, listenAddr, nil, io.Discard)
+			if len(results) != 1 {
+				t.Fatalf("got %d STUN results, want 1", len(results))
+			}
+			if tc.want {
+				if results[0].Err != nil || len(addrs) != 1 {
+					t.Fatalf("matching address rejected: addrs=%+v err=%v", addrs, results[0].Err)
+				}
+				return
+			}
+			if len(addrs) != 0 {
+				t.Fatalf("mismatched address became a candidate: %+v", addrs)
+			}
+			if results[0].Err == nil || !strings.Contains(results[0].Err.Error(), "does not match network "+tc.network) {
+				t.Fatalf("result error = %v, want a family mismatch", results[0].Err)
+			}
+		})
+	}
+}
+
 func TestStunOne(t *testing.T) {
 	timeout := 3 * time.Second
 	results, err := GetPublicIPs("udp4", ":20000", timeout, false, nil)
