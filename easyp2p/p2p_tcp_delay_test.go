@@ -102,6 +102,12 @@ func TestTCPRSPBurstDelayFollowsPassiveStagger(t *testing.T) {
 	if tcpRSPBurstDelay != 2800*time.Millisecond {
 		t.Fatalf("tcpRSPBurstDelay = %s, want 2800ms", tcpRSPBurstDelay)
 	}
+	if got := tcpRSPBurstWait(0); got != 2800*time.Millisecond {
+		t.Fatalf("tcpRSPBurstWait(0) = %s, want 2800ms", got)
+	}
+	if got := tcpRSPBurstWait(passiveDelay); got != 800*time.Millisecond {
+		t.Fatalf("tcpRSPBurstWait(%s) = %s, want 800ms", passiveDelay, got)
+	}
 }
 
 func TestTCPTraversalErrorGracePeriod(t *testing.T) {

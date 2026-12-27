@@ -673,8 +673,8 @@ func TestUDPPunchClientTTLProgression(t *testing.T) {
 		}
 	}
 
-	// RDP (hard client vs symm/hard server): 5 -> 8 -> 12 -> 64 (batch 1+)
-	wantRDP := []int{5, 8, 12, 64, 64}
+	// RDP (hard/symm client vs hard/symm server): 5 -> 8 -> 12 -> 10 (batch 1 before peer opens RSP at t=5s) -> 64 (batch 2+)
+	wantRDP := []int{5, 8, 12, 10, 64, 64}
 	for i, want := range wantRDP {
 		if got := udpPunchClientTTL(5, i, false, true, false, false); got != want {
 			t.Fatalf("RDP step %d: got %d, want %d", i, got, want)
@@ -737,5 +737,17 @@ func TestPaceUDPPunchBurstCancelsPromptly(t *testing.T) {
 	cancel()
 	if paceUDPPunchBurst(ctx, udpPunchPaceBatch) {
 		t.Fatal("expected canceled context to stop burst pacing")
+	}
+}
+
+func TestUDPRDPBatchWaitAbsorbsPacingDuration(t *testing.T) {
+	if got := udpRDPBatchWait(3*time.Second, 375*time.Millisecond); got != 2625*time.Millisecond {
+		t.Fatalf("udpRDPBatchWait(3s, 375ms) = %s, want 2625ms", got)
+	}
+	if got := udpRDPBatchWait(3*time.Second, 3*time.Second); got != 0 {
+		t.Fatalf("udpRDPBatchWait(3s, 3s) = %s, want 0", got)
+	}
+	if got := udpRDPBatchWait(3*time.Second, 4*time.Second); got != 0 {
+		t.Fatalf("udpRDPBatchWait(3s, 4s) = %s, want 0", got)
 	}
 }

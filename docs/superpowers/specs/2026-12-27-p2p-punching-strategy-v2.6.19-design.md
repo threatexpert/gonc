@@ -21,16 +21,16 @@
 - **设计原则**：短 TTL 仅在 Server 尚未开洞（`t < 2s`）以及 RSP 首批开本地 CGNAT 映射时有意义；一旦 Server 在 `t = 2s` 完成开洞，应尽快切到全量 `TTL=64` 确保穿透多跳跨网路径。
 - **新策略**：
   - **同局域网（`inSameLAN`）、Relay 模式，或初始 `baseTTL >= 64`**：全程固定 `TTL = 64`。
-  - **`easy vs easy` 与 `RDP`（`randomDstPort`）**：
+  - **`easy vs easy`**：
     - `step 0 (t=0s)`：`baseTTL`（默认 `5`；多公网 IPv4 出口时默认 `10`）
     - `step 1 (t=1s)`：`max(baseTTL, 8)`
     - `step 2 (t=2s)`：`max(baseTTL, 12)`
     - `step 3+ (t>=3s)`：**`64`**
-  - **`RSP`（`randomSrcPort`）**：
+  - **`RSP`（`randomSrcPort`）与 `RDP`（`randomDstPort`，双非 `easy` 时 Client 走 RDP、Server 在 `t=5s` 开 RSP）**：
     - `step 0 ~ 2 (t=0..2s)`：`baseTTL` → `max(baseTTL, 8)` → `max(baseTTL, 12)`
-    - **进入 `step 3 (t=3s)` 的 RSP 第 1 批之前**：先在主 socket 上向远端主地址及 `RemoteUDP4NATAlternative` 补发 1 轮 **`TTL=64`** 探测包；若对端为 Address-Restricted / Full-Cone，可直接秒连，省去随机端口碰撞。
-    - `step 3`（RSP 第 1 批）：`max(baseTTL, 10)`
-    - `step 4+`（RSP 第 2 批及之后）：**`64`**
+    - **进入 `step 3 (t=3s)` 的 RSP 第 1 批之前**（未设置 `BIPA_DEBUG=1` 时）：先在主 socket 上向远端主地址及 `RemoteUDP4NATAlternative` 补发 1 轮 **`TTL=64`** 探测包；若对端为 Address-Restricted / Full-Cone，可直接秒连，省去随机端口碰撞。
+    - `step 3`（RSP / RDP 第 1 批）：`max(baseTTL, 10)`
+    - `step 4+`（第 2 批及之后）：**`64`**
 
 ### 2. UDP 与 TCP 并发突发微节拍（Micro-pacing）
 
@@ -42,7 +42,7 @@
   - UDP `sendRDPPing`、UDP `sendRSPPing`
   - TCP `randomDstPort`（RDP）、TCP `randomSrcPort`（RSP）
 - **对总耗时与时序的影响**：
-  - UDP 整轮总超时不变（`easy vs easy` / LAN 仍为 `8s`，含 `hard/symm` 仍为 `18s`）；RSP 的 `240ms` 节拍被包含在 `7s` 的 `ctxRSP` 窗口内，总批次数不变。
+  - UDP 整轮总超时不变（`easy vs easy` / LAN 仍为 `8s`，含 `hard/symm` 仍为 `18s`）；RSP 的节拍被包含在 `7s` 的 `ctxRSP` 窗口内，RDP 的批次等待通过 `udpRDPBatchWait` 扣除本批 `sendRDPPing()` 实际耗时（避免在 Windows 15.6ms 时钟粒度下累积延迟把第 4 批挤出 `18s` 窗口），两者的总批次数与发包量均不变。
   - TCP Passive 在 `t = 2.0s` 启动，`~2.24s` 发完 600 个 RDP，距离 Active `t = 2.8s` 启动仍有 `~0.56s` 余量，不影响相位对齐。
 
 ### 3. UDP RDP 跨批次目标端口去重
@@ -65,7 +65,7 @@
   - 但在 TCP `hard/symm (RSP)` vs `easy (RDP)` 中，Active 是把 600 个 `TTL=64` SYN 集中打向 Passive 唯一未开启的 `port+100`；而 Passive 是盲打 Active 的 600 个随机端口（几乎不会毒化 Active 尚未分配的随机外网端口），且移动网络 CGNAT 往往放行出站 `SYN` 换回的 `SYN+ACK`、却拦截对端主动打进来的裸 `SYN`。
 - **修复**：
   - 保留 Passive 的 `tcpActiveDialDelay = 2s` 不变（保障与旧版 `gonc` 100% 兼容，同时保留同局域网 `inSameLAN` 和 `LANProbeOnly` 零延迟逻辑）。
-  - 新增 `tcpRSPBurstDelay = 2800ms`：Active 在 `t = 0s` 发出首个 `"dial"` 试探连接后，使用 `netx.WaitContext(attemptCtx, tcpRSPBurstDelay)` 等待：
+  - 新增 `tcpRSPBurstDelay = 2800ms`（通过 `tcpRSPBurstWait(activeDialDelay)` 扣除已等待的 `activeDialDelay`，避免在 `ROLE_DEBUG` 等调试场景下与 Passive 2s 延迟叠加）：Active 在 `t = 0s` 发出首个 `"dial"` 试探连接后，使用 `netx.WaitContext(attemptCtx, wait)` 等待：
     - 若对端是公网 IP / 无防火墙，首包直连成功会通过 `tryCommit` 取消 `attemptCtx` 并立即退出（零额外延迟，无需并发 600 端口）；
     - 若首包失败（含提前收到 RST）或超时，不再提前抢跑，严格等到 `t = 2.8s`（Passive 已在 `t = 2.0s` 开好 RDP 映射）再发起并发 RSP。
 - **修复后三轮相位对齐**（两端 `timeoutPerconn = 6s`）：

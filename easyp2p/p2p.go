@@ -1933,7 +1933,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 					sendPing(i)
 				} else {
 					if randomSrcPort {
-						if isClient && i == 3 && !inSameLAN && !relayMode {
+						if isClient && i == 3 && !inSameLAN && !relayMode && os.Getenv("BIPA_DEBUG") != "1" {
 							// 此时 Server 已在 t=2s 开洞；进 RSP 前先用主 socket 补发一包 TTL=64 PING，
 							// 若对端为 Address-Restricted / Full-Cone 可直接秒连，免去随机端口碰撞。
 							_ = writeBuconnWithTTL(pingPayload, remoteUDPAddr, 64)
@@ -1945,10 +1945,14 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 						}
 						sendRSPPing(RPP_TIMEOUT * time.Second)
 					} else if randomDstPort {
+						batchStart := time.Now()
 						sendRDPPing()
 						//大批量发的话，多等等，等回复，如果有回复立刻终止，否则持续大量，即使这批打洞成功，却被下批打爆NAT的映射表
-						if err := netx.WaitContext(ctxStopPunching, time.Duration(RPP_TIMEOUT/2)*time.Second); err != nil {
-							return
+						//扣除本批微节拍发包耗时，避免累积延迟把第 4 批挤出 18s 超时窗口
+						if wait := udpRDPBatchWait(time.Duration(RPP_TIMEOUT/2)*time.Second, time.Since(batchStart)); wait > 0 {
+							if err := netx.WaitContext(ctxStopPunching, wait); err != nil {
+								return
+							}
 						}
 					} else if p2pInfo.LocalNATType != "relay" && p2pInfo.RemoteNATType == "relay" {
 						// relay模式下，前几个sendPing失败了，尝试换源端口
@@ -2242,6 +2246,13 @@ func tcpActiveDialDelay(isClient, inSameLAN, lanProbeOnly bool) time.Duration {
 // strictly greater than Passive's 2s activeDialDelay so Passive (easy, RDP)
 // opens its shifted (+100) port and RDP NAT mappings before RSP SYNs arrive.
 const tcpRSPBurstDelay = 2800 * time.Millisecond
+
+func tcpRSPBurstWait(activeDialDelay time.Duration) time.Duration {
+	if activeDialDelay >= tcpRSPBurstDelay {
+		return 0
+	}
+	return tcpRSPBurstDelay - activeDialDelay
+}
 
 const tcpUnsynchronizedSameLANRetryInterval = 250 * time.Millisecond
 
@@ -2770,8 +2781,10 @@ func Auto_P2P_TCP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 							triedDirectDial = true
 							wg.Add(1)
 							go tryConnect(remoteAddr, newLocalAddr, false, timeoutPerconn, isClient, "dial")
-							if err := netx.WaitContext(attemptCtx, tcpRSPBurstDelay); err != nil {
-								return
+							if wait := tcpRSPBurstWait(activeDialDelay); wait > 0 {
+								if err := netx.WaitContext(attemptCtx, wait); err != nil {
+									return
+								}
 							}
 						} else {
 							wg.Add(1)
