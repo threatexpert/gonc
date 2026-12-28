@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -34,6 +35,9 @@ var (
 )
 
 var GlobalPortRegistry sync.Map
+
+// linkAgentSessionSeq numbers linkagent sessions so their log lines can be told apart.
+var linkAgentSessionSeq atomic.Uint64
 
 type PortOwner struct {
 	OwnerID  string       // 客户端指纹
@@ -343,7 +347,7 @@ func App_mux_main_withconfig(conn net.Conn, config *AppMuxConfig) {
 
 	err := handleMuxSession(&cfg)
 	if err != nil && !isExpectedMuxClose(err) {
-		config.Logger.Printf(":mux: %v\n", err)
+		cfg.Logger.Printf(":mux: %v\n", err) // cfg.Logger carries the session tag, if any
 	}
 }
 
@@ -1000,8 +1004,21 @@ func handleListenMode(cfg *MuxSessionConfig, notifyAddrChan chan<- string, done 
 	return runLinkListener(cfg, session, ln, scheme, rtConfig, sessionDone)
 }
 
+// newMuxSessionLogger returns a logger that adds "[#id peer-address] " after the
+// base prefix. It shares the base logger's output.
+func newMuxSessionLogger(base *log.Logger, id uint64, conn net.Conn) *log.Logger {
+	peer := "unknown"
+	if addr := conn.RemoteAddr(); addr != nil {
+		peer = addr.String()
+	}
+	return log.New(base.Writer(), fmt.Sprintf("%s[#%d %s] ", base.Prefix(), id, peer), base.Flags())
+}
+
 // handleLinkAgentMode (Remote)
 func handleLinkAgentMode(cfg *MuxSessionConfig) error {
+	// 每个会话使用独立的日志前缀，便于在多个 link 客户端同时连接时追踪流量来源
+	cfg.Logger = newMuxSessionLogger(cfg.Logger, linkAgentSessionSeq.Add(1), cfg.SessionConn)
+
 	if err := sendHello(cfg.SessionConn, "linkagent"); err != nil {
 		return err
 	}
