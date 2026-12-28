@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	mathrand "math/rand"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,108 @@ var (
 	udpPunchPaceBatch = 25
 	udpPunchPaceDelay = 10 * time.Millisecond
 )
+
+// udpServerPreOpenMaxTTL keeps a large -punch-short-ttl on the server from
+// reaching the client before the client has opened its own NAT.
+const udpServerPreOpenMaxTTL = 10
+
+// udpPreOpenBaseTTL picks the pre-open TTL for this side. The client keeps the
+// TTL chosen for its role (raised for multi-exit hosts, whose NAT may be further
+// away). The server's is capped, unless it is 64 or more, which means "no
+// short-TTL packets": such a server stays silent until its full-TTL phase.
+func udpPreOpenBaseTTL(clientTTL, shortTTL int, isClient bool) int {
+	if isClient {
+		return clientTTL
+	}
+	if shortTTL >= 64 {
+		return 64
+	}
+	return min(shortTTL, udpServerPreOpenMaxTTL)
+}
+
+// udpEasyEasyPreOpenTTL computes the dual-sided pre-open TTL for WAN easy-vs-easy
+// UDP traversal. Both peers open their own NATs at t=0s (TTL=3) and t=1s (baseTTL,
+// default 5) without hitting each other's strict firewalls; Server switches to 64
+// at t=2s and Client switches to 64 at t=3s. 0 means "send nothing in this step".
+func udpEasyEasyPreOpenTTL(baseTTL, step int, isClient bool) int {
+	if baseTTL >= 64 {
+		if !isClient && step < 2 {
+			return 0
+		}
+		return 64
+	}
+	switch step {
+	case 0:
+		return min(baseTTL, 3)
+	case 1:
+		return baseTTL
+	case 2:
+		if isClient {
+			return baseTTL
+		}
+		return 64
+	default:
+		return 64
+	}
+}
+
+// udpEasyShiftTTL computes the TTL for the t=4s clean shifted-port (+100) escape
+// hatch on WAN easy-vs-easy UDP traversal. Both peers get a full 2-second pre-open
+// window (t=4s, 5s) with a slightly higher short TTL (default 7), matching the
+// primary port's start-time gap tolerance; Server moves to 64 at t=6s and Client
+// moves to 64 at t=7s. 0 means "send nothing in this step".
+func udpEasyShiftTTL(baseTTL, step int, isClient bool) int {
+	if baseTTL >= 64 {
+		if !isClient && step < 6 {
+			return 0
+		}
+		return 64
+	}
+	shiftTTL := min(max(baseTTL+2, 7), 64)
+	switch {
+	case step <= 5:
+		return shiftTTL
+	case step == 6:
+		if isClient {
+			return shiftTTL
+		}
+		return 64
+	default:
+		return 64
+	}
+}
+
+func addrPortNumber(addr string) int {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func canUseEasyUDPPortShift(p2pInfo *P2PAddressInfo, sessCtx *P2PSessionContext, inSameLAN, relayMode, isSharedUDPConn bool) bool {
+	if inSameLAN || relayMode || isSharedUDPConn || p2pInfo == nil || sessCtx == nil {
+		return false
+	}
+	if p2pInfo.LocalNATType != "easy" || p2pInfo.RemoteNATType != "easy" {
+		return false
+	}
+	if !hasCap(sessCtx.LocalCaps, CapUDPBidiPunch) || !hasCap(sessCtx.RemoteCaps, CapUDPBidiPunch) {
+		return false
+	}
+	if !hasCap(sessCtx.LocalCaps, CapUDPEasyPortShift) || !hasCap(sessCtx.RemoteCaps, CapUDPEasyPortShift) {
+		return false
+	}
+	localLANPort := addrPortNumber(p2pInfo.LocalLAN)
+	localNATPort := addrPortNumber(p2pInfo.LocalNAT)
+	remoteLANPort := addrPortNumber(p2pInfo.RemoteLAN)
+	remoteNATPort := addrPortNumber(p2pInfo.RemoteNAT)
+	return localLANPort > 0 && localLANPort == localNATPort && remoteLANPort > 0 && remoteLANPort == remoteNATPort
+}
 
 func udpRDPBatchWait(target, elapsed time.Duration) time.Duration {
 	if elapsed >= target {

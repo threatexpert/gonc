@@ -56,6 +56,8 @@ const (
 	CapMultiExitUDPPunch = "multi-exit-udp-punch"
 	// CapUDPBidiPunch 能力标识，支持UDP双向确认打洞（防非对称路由误判）
 	CapUDPBidiPunch = "udp-bidi-punch"
+	// CapUDPEasyPortShift 能力标识，支持 easy-vs-easy UDP 4秒未通时切换 +100 干净端口逃生
+	CapUDPEasyPortShift = "udp-easy-port-shift"
 )
 
 // P2PSessionContext 描述一次打洞会话的全局上下文（所有候选共享）
@@ -562,6 +564,7 @@ func Do_autoP2PEx2(ctx context.Context, networks []string, bind, sessionUid stri
 	myInfoForExchange.Caps = []string{
 		CapMultiExitUDPPunch, // 多出口并行UDP打洞能力
 		CapUDPBidiPunch,      // UDP双向确认打洞能力
+		CapUDPEasyPortShift,  // easy-vs-easy UDP 4秒切换 +100 干净端口逃生能力
 	}
 	if !isLANProbeDisabled() {
 		myInfoForExchange.Caps = append(myInfoForExchange.Caps,
@@ -1209,6 +1212,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			ttl = 10
 		}
 	}
+	easyBaseTTL := udpPreOpenBaseTTL(ttl, PunchingShortTTL, isClient)
 	if !inSameLAN && (p2pInfo.LocalNATType != "easy" || p2pInfo.RemoteNATType != "easy") {
 		count = 4 + RPP_TIMEOUT*2
 	} else {
@@ -1227,6 +1231,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 	type AddrPair struct {
 		Local  *net.UDPAddr
 		Remote *net.UDPAddr
+		Tag    string
 	}
 	gotHoleCh := make(chan AddrPair, 1)
 	recvChan := make(chan bool)
@@ -1263,6 +1268,12 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 	bidiPunch := !relayMode && sessCtx != nil &&
 		hasCap(sessCtx.LocalCaps, CapUDPBidiPunch) &&
 		hasCap(sessCtx.RemoteCaps, CapUDPBidiPunch)
+	isEasyEasyWAN := !inSameLAN && !relayMode && p2pInfo.LocalNATType == "easy" && p2pInfo.RemoteNATType == "easy"
+	easyPortShiftEnabled := canUseEasyUDPPortShift(p2pInfo, sessCtx, inSameLAN, relayMode, isSharedUDPConn)
+	if easyPortShiftEnabled && count < 10 {
+		// Give the t=4s shifted port a full 2s pre-open (t=4..5s) plus 4s of full-TTL attempts (t=6..9s).
+		count = 10
+	}
 	pingPayload, pongPayload, ackPayload := makeUDPPunchPackets(punchPayload, bidiPunch)
 
 	writeBuconnWithTTL := func(payload []byte, dst net.Addr, pktTTL int) error {
@@ -1272,7 +1283,9 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 		if curConn == nil {
 			return net.ErrClosed
 		}
-		_ = netx.SetUDPTTL(curConn, pktTTL)
+		if err := netx.SetUDPTTL(curConn, pktTTL); err != nil && pktTTL < 64 {
+			return err
+		}
 		_, err := curConn.WriteTo(payload, dst)
 		return err
 	}
@@ -1296,6 +1309,8 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 	p2pLogf(logWriter, "  - %-14s: %s (reason: %s)\n", "Best Route", remoteAddr, routeReason)
 	if isClient {
 		p2pLogf(logWriter, "  - %-14s: sending PING every 1s (start immediately)\n", "Client Mode")
+	} else if !inSameLAN && !relayMode && easyBaseTTL < 64 {
+		p2pLogf(logWriter, "  - %-14s: sending PING every 1s (short TTL pre-open, full TTL after 2s)\n", "Server Mode")
 	} else {
 		p2pLogf(logWriter, "  - %-14s: sending PING every 1s (start after 2s)\n", "Server Mode")
 	}
@@ -1486,7 +1501,11 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 
 			buconnWriteMu.Lock()
 			curConn := buconn.CurrentConn()
-			_ = netx.SetUDPTTL(curConn, ttl)
+			if ttlErr := netx.SetUDPTTL(curConn, ttl); ttlErr != nil && ttl < 64 {
+				// Never send a short-TTL pre-open packet at full TTL when the OS rejects the hop-limit option.
+				buconnWriteMu.Unlock()
+				return true
+			}
 			_, sendErr := curConn.WriteTo(pingPayload, remoteUDPAddr)
 			buconnWriteMu.Unlock()
 			punchStats.noteSend(sendErr)
@@ -1628,6 +1647,219 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			}
 			return true
 		}
+		startSourceReader := func(c *net.UDPConn, receiver *udpPunchReceiver, cWriteMu *sync.Mutex, tag string) {
+			if cWriteMu == nil {
+				cWriteMu = &sync.Mutex{}
+			}
+			sourceReaders.Add(1)
+			go func(c *net.UDPConn, receiver *udpPunchReceiver, cWriteMu *sync.Mutex) {
+				defer sourceReaders.Done()
+				var replyTimers []*time.Timer
+				lastReplyAt := make(map[string]time.Time)
+				var replyStopped bool
+				stopReplies := func() {
+					cWriteMu.Lock()
+					replyStopped = true
+					for _, t := range replyTimers {
+						t.Stop()
+					}
+					replyTimers = nil
+					cWriteMu.Unlock()
+				}
+				defer func() {
+					stopReplies()
+					receiver.finish()
+				}()
+
+				// 读取响应
+				buf := make([]byte, 32)
+				for {
+					var raddr *net.UDPAddr
+					n, err := readUDPPunchPacket(ctxRound, receiver, func(buf []byte) (int, error) {
+						n, addr, err := c.ReadFromUDP(buf)
+						raddr = addr
+						return n, err
+					}, buf)
+					if err != nil {
+						return // 超时或读取错误
+					}
+
+					kind := classifyUDPPunchPacket(buf[:n], punchPayload, bidiPunch)
+					punchStats.noteRecv(kind)
+
+					switch kind {
+					case udpPunchPacketLegacy:
+						if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
+							return
+						}
+						// 避免回复多个成功打出的洞
+						// 只有第一个成功的协程会执行后续操作
+						pickOnce.Do(func() {
+							// 标记成功并发送确认包
+							cWriteMu.Lock()
+							netx.SetUDPTTL(c, 64)
+							_, _ = c.WriteToUDP(punchPayload, raddr)
+							cWriteMu.Unlock()
+							if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
+								return
+							}
+							cWriteMu.Lock()
+							_, _ = c.WriteToUDP(punchPayload, raddr)
+							cWriteMu.Unlock()
+
+							// 获取本地地址并传递结果
+							laddr := c.LocalAddr().(*net.UDPAddr)
+							receiver.finish() // Close before the selected port is rebound.
+							select {
+							case gotHoleCh <- AddrPair{Local: laddr, Remote: raddr, Tag: tag}:
+							default:
+							}
+						})
+						return
+
+					case udpPunchPacketPing:
+						replyPayload := pongPayload
+						if !isClient {
+							replyPayload = pingPayload
+						}
+						raddrKey := raddr.String()
+						now := time.Now()
+						cWriteMu.Lock()
+						last := lastReplyAt[raddrKey]
+						if !replyStopped && (last.IsZero() || now.Sub(last) >= 100*time.Millisecond) {
+							firstReply := last.IsZero()
+							lastReplyAt[raddrKey] = now
+							_ = netx.SetUDPTTL(c, 64)
+							_, _ = c.WriteToUDP(replyPayload, raddr)
+							if firstReply {
+								dst := &net.UDPAddr{IP: append(net.IP(nil), raddr.IP...), Port: raddr.Port, Zone: raddr.Zone}
+								t := time.AfterFunc(150*time.Millisecond, func() {
+									cWriteMu.Lock()
+									defer cWriteMu.Unlock()
+									if replyStopped || ctxStopPunching.Err() != nil || !receiver.active.Load() {
+										return
+									}
+									_ = netx.SetUDPTTL(c, 64)
+									_, _ = c.WriteToUDP(replyPayload, dst)
+								})
+								replyTimers = append(replyTimers, t)
+							}
+						}
+						cWriteMu.Unlock()
+
+					case udpPunchPacketPong:
+						if isClient {
+							continue
+						}
+						if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
+							return
+						}
+						pickOnce.Do(func() {
+							stopReplies()
+							laddr := c.LocalAddr().(*net.UDPAddr)
+							receiver.finish() // Close before the selected port is rebound.
+							select {
+							case gotHoleCh <- AddrPair{Local: laddr, Remote: raddr, Tag: tag}:
+							default:
+							}
+						})
+						return
+
+					case udpPunchPacketAck:
+						if !isClient {
+							continue
+						}
+						if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
+							return
+						}
+						pickOnce.Do(func() {
+							stopReplies()
+							laddr := c.LocalAddr().(*net.UDPAddr)
+							receiver.finish() // Close before the selected port is rebound.
+							select {
+							case gotHoleCh <- AddrPair{Local: laddr, Remote: raddr, Tag: tag}:
+							default:
+							}
+						})
+						return
+					}
+				}
+			}(c, receiver, cWriteMu)
+		}
+
+		var (
+			easyShiftInit     bool
+			easyShiftConn     *net.UDPConn
+			easyShiftReceiver *udpPunchReceiver
+			easyShiftWriteMu  sync.Mutex
+			easyShiftRemotes  []*net.UDPAddr
+		)
+		sendEasyShiftPing := func(step int) {
+			if !easyPortShiftEnabled || os.Getenv("BIPA_DEBUG") == "1" {
+				return
+			}
+			if !easyShiftInit {
+				easyShiftInit = true
+				shiftLocalPort := incPort(localAddr.Port, 100)
+				shiftRemotePort := incPort(remoteUDPAddr.Port, 100)
+				shiftLocalAddr := &net.UDPAddr{IP: append(net.IP(nil), localAddr.IP...), Port: shiftLocalPort, Zone: localAddr.Zone}
+				primaryShiftRemote := &net.UDPAddr{IP: append(net.IP(nil), remoteUDPAddr.IP...), Port: shiftRemotePort, Zone: remoteUDPAddr.Zone}
+				easyShiftRemotes = []*net.UDPAddr{primaryShiftRemote}
+				for _, altAddr := range p2pInfo.RemoteUDP4NATAlternative {
+					if altUA, err := net.ResolveUDPAddr(network, altAddr); err == nil && altUA.Port == remoteUDPAddr.Port {
+						easyShiftRemotes = append(easyShiftRemotes, &net.UDPAddr{IP: append(net.IP(nil), altUA.IP...), Port: shiftRemotePort, Zone: altUA.Zone})
+					}
+				}
+				var conn *net.UDPConn
+				receiver, err := sourceReceivers.add(ctxStopPunching, func() (*udpPunchReceiver, error) {
+					var err error
+					conn, err = sessCtx.listenUDP(network, shiftLocalAddr)
+					if err != nil {
+						return nil, err
+					}
+					return newUDPPunchReceiver(punchStats, func() { conn.Close() }), nil
+				})
+				if err != nil {
+					if ctxStopPunching.Err() == nil {
+						punchStats.noteBindError(err)
+					}
+					return
+				}
+				easyShiftConn = conn
+				easyShiftReceiver = receiver
+				p2pLogf(logWriter, "  ↑ Trying shifted easy-vs-easy port %d -> %s\n", shiftLocalPort, primaryShiftRemote.String())
+				startSourceReader(easyShiftConn, easyShiftReceiver, &easyShiftWriteMu, "port-shift")
+			}
+			if easyShiftConn == nil || easyShiftReceiver == nil || !easyShiftReceiver.active.Load() {
+				return
+			}
+			shiftTTL := udpEasyShiftTTL(easyBaseTTL, step, isClient)
+			if shiftTTL == 0 {
+				return // 不发短 TTL 的服务端：保持监听，等到全 TTL 阶段再发
+			}
+			easyShiftWriteMu.Lock()
+			if !easyShiftReceiver.active.Load() {
+				easyShiftWriteMu.Unlock()
+				return
+			}
+			if ttlErr := netx.SetUDPTTL(easyShiftConn, shiftTTL); ttlErr != nil && shiftTTL < 64 {
+				easyShiftWriteMu.Unlock()
+				return
+			}
+			sentOK := 0
+			for _, dst := range easyShiftRemotes {
+				_, sendErr := easyShiftConn.WriteToUDP(pingPayload, dst)
+				punchStats.noteSend(sendErr)
+				if sendErr == nil {
+					sentOK++
+				}
+			}
+			easyShiftWriteMu.Unlock()
+			if sentOK > 0 {
+				p2pLogf(logWriter, "  ↑ Sent shifted PING(TTL=%d) to %d IP (%d)\n", shiftTTL, len(easyShiftRemotes), step-3)
+			}
+		}
+
 		sendRSPPing := func(timeout time.Duration) bool {
 			ctxRSP, cancel := context.WithTimeout(ctxRound, timeout)
 			defer cancel()
@@ -1682,137 +1914,7 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 					receiver.finish()
 					continue
 				}
-				sourceReaders.Add(1)
-				go func(c *net.UDPConn, receiver *udpPunchReceiver) {
-					defer sourceReaders.Done()
-					var cWriteMu sync.Mutex
-					var replyTimers []*time.Timer
-					lastReplyAt := make(map[string]time.Time)
-					var replyStopped bool
-					stopReplies := func() {
-						cWriteMu.Lock()
-						replyStopped = true
-						for _, t := range replyTimers {
-							t.Stop()
-						}
-						replyTimers = nil
-						cWriteMu.Unlock()
-					}
-					defer func() {
-						stopReplies()
-						receiver.finish()
-					}()
-
-					// 读取响应
-					buf := make([]byte, 32)
-					for {
-						var raddr *net.UDPAddr
-						n, err := readUDPPunchPacket(ctxRound, receiver, func(buf []byte) (int, error) {
-							n, addr, err := c.ReadFromUDP(buf)
-							raddr = addr
-							return n, err
-						}, buf)
-						if err != nil {
-							return // 超时或读取错误
-						}
-
-						kind := classifyUDPPunchPacket(buf[:n], punchPayload, bidiPunch)
-						punchStats.noteRecv(kind)
-
-						switch kind {
-						case udpPunchPacketLegacy:
-							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
-								return
-							}
-							// 避免回复多个成功打出的洞
-							// 只有第一个成功的协程会执行后续操作
-							pickOnce.Do(func() {
-								// 标记成功并发送确认包
-								netx.SetUDPTTL(c, 64)
-								_, _ = c.WriteToUDP(punchPayload, raddr)
-								if err := netx.WaitContext(ctxRound, 250*time.Millisecond); err != nil {
-									return
-								}
-								_, _ = c.WriteToUDP(punchPayload, raddr)
-
-								// 获取本地地址并传递结果
-								laddr := c.LocalAddr().(*net.UDPAddr)
-								receiver.finish() // Close before the selected port is rebound.
-								select {
-								case gotHoleCh <- AddrPair{laddr, raddr}:
-								default:
-								}
-							})
-							return
-
-						case udpPunchPacketPing:
-							replyPayload := pongPayload
-							if !isClient {
-								replyPayload = pingPayload
-							}
-							raddrKey := raddr.String()
-							now := time.Now()
-							cWriteMu.Lock()
-							last := lastReplyAt[raddrKey]
-							if !replyStopped && (last.IsZero() || now.Sub(last) >= 100*time.Millisecond) {
-								firstReply := last.IsZero()
-								lastReplyAt[raddrKey] = now
-								_ = netx.SetUDPTTL(c, 64)
-								_, _ = c.WriteToUDP(replyPayload, raddr)
-								if firstReply {
-									dst := &net.UDPAddr{IP: append(net.IP(nil), raddr.IP...), Port: raddr.Port, Zone: raddr.Zone}
-									t := time.AfterFunc(150*time.Millisecond, func() {
-										cWriteMu.Lock()
-										defer cWriteMu.Unlock()
-										if replyStopped || ctxStopPunching.Err() != nil || !receiver.active.Load() {
-											return
-										}
-										_ = netx.SetUDPTTL(c, 64)
-										_, _ = c.WriteToUDP(replyPayload, dst)
-									})
-									replyTimers = append(replyTimers, t)
-								}
-							}
-							cWriteMu.Unlock()
-
-						case udpPunchPacketPong:
-							if isClient {
-								continue
-							}
-							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
-								return
-							}
-							pickOnce.Do(func() {
-								stopReplies()
-								laddr := c.LocalAddr().(*net.UDPAddr)
-								receiver.finish() // Close before the selected port is rebound.
-								select {
-								case gotHoleCh <- AddrPair{laddr, raddr}:
-								default:
-								}
-							})
-							return
-
-						case udpPunchPacketAck:
-							if !isClient {
-								continue
-							}
-							if !sourceReceivers.selectReceiver(ctxStopPunching, receiver, stopPunching) {
-								return
-							}
-							pickOnce.Do(func() {
-								stopReplies()
-								laddr := c.LocalAddr().(*net.UDPAddr)
-								receiver.finish() // Close before the selected port is rebound.
-								select {
-								case gotHoleCh <- AddrPair{laddr, raddr}:
-								default:
-								}
-							})
-							return
-						}
-					}
-				}(conn, receiver)
+				startSourceReader(conn, receiver, nil, "RSP")
 				if !paceUDPPunchBurst(ctxStopPunching, bound) {
 					break
 				}
@@ -1908,8 +2010,22 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			return
 		}
 
-		if isClient {
-			// 客户端：立即发 ping
+		if isClient || isEasyEasyWAN {
+			// 客户端立即发 ping；公网 easy-vs-easy 的服务端也从 t=0s 开始发短 TTL 预开本端防火墙，t=2s 再切 TTL=64
+			// （-punch-short-ttl >= 64 的服务端在循环内前 2 步不发包，等同原来的 2 秒等待）
+		} else if !inSameLAN && !relayMode && easyBaseTTL < 64 {
+			// 非 easy 公网服务端在前 2 秒等待期内同步发 2 包短 TTL（3 -> baseTTL）预开本端主端口防火墙，
+			// 保持 t=2s 进入 TTL=64、t=5s 进入 RDP/RSP 的原有节奏不变。
+			for preStep := 0; preStep < 2; preStep++ {
+				ttl = udpEasyEasyPreOpenTTL(easyBaseTTL, preStep, false)
+				if !sendPing(preStep) {
+					return
+				}
+				if err := netx.WaitContext(ctxStopPunching, time.Second); err != nil {
+					return
+				}
+			}
+			ttl = 64
 		} else {
 			// 服务端：2秒后发 ping
 			if err := netx.WaitContext(ctxStopPunching, 2*time.Second); err != nil {
@@ -1928,9 +2044,24 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			case <-ctxRound.Done():
 				return
 			default:
-				if i < 3 {
-					//前面几次用普通方式打洞
-					sendPing(i)
+				if isEasyEasyWAN {
+					ttl = udpEasyEasyPreOpenTTL(easyBaseTTL, i, isClient)
+					if ttl > 0 {
+						sendPing(i)
+					}
+					if i >= 4 {
+						sendEasyShiftPing(i)
+					}
+				} else if i < 3 {
+					//前面几次用普通方式打洞；公网客户端首包用 TTL=min(baseTTL,3) 与服务端对称预开洞，后续恢复 baseTTL
+					if isClient && !inSameLAN && !relayMode && i == 0 && ttl < 64 {
+						savedTTL := ttl
+						ttl = min(ttl, 3)
+						sendPing(i)
+						ttl = savedTTL
+					} else {
+						sendPing(i)
+					}
 				} else {
 					if isClient {
 						if ttl < 64 {
@@ -1995,10 +2126,14 @@ func Auto_P2P_UDP_NAT_Traversal(ctx context.Context, network, sessionUid string,
 			buconn.Close()
 			break
 		}
+		tag := addrPair.Tag
+		if tag == "" {
+			tag = "RSP"
+		}
 		if relayMode {
-			p2pLogf(logWriter, "UDP relay connection established (RSP)!\n")
+			p2pLogf(logWriter, "UDP relay connection established (%s)!\n", tag)
 		} else {
-			p2pLogf(logWriter, "P2P(UDP) connection established (RSP)!\n")
+			p2pLogf(logWriter, "P2P(UDP) connection established (%s)!\n", tag)
 		}
 		stopPunching()
 		buconn.Close()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -704,5 +705,314 @@ func TestUDPRDPBatchWaitAbsorbsPacingDuration(t *testing.T) {
 	}
 	if got := udpRDPBatchWait(3*time.Second, 4*time.Second); got != 0 {
 		t.Fatalf("udpRDPBatchWait(3s, 4s) = %s, want 0", got)
+	}
+}
+
+func TestUDPEasyEasyPreOpenAndShiftTTL(t *testing.T) {
+	// Default baseTTL=5:
+	// Client: 3, 5, 5, 64, 64
+	// Server: 3, 5, 64, 64, 64
+	wantClient := []int{3, 5, 5, 64, 64}
+	wantServer := []int{3, 5, 64, 64, 64}
+	for i := range wantClient {
+		if got := udpEasyEasyPreOpenTTL(5, i, true); got != wantClient[i] {
+			t.Fatalf("client pre-open step %d = %d, want %d", i, got, wantClient[i])
+		}
+		if got := udpEasyEasyPreOpenTTL(5, i, false); got != wantServer[i] {
+			t.Fatalf("server pre-open step %d = %d, want %d", i, got, wantServer[i])
+		}
+	}
+
+	// Custom smaller baseTTL=2 is not raised above baseTTL on step 0.
+	if got := udpEasyEasyPreOpenTTL(2, 0, true); got != 2 {
+		t.Fatalf("baseTTL=2 step 0 = %d, want 2", got)
+	}
+	// Explicit full TTL=64 stays 64 throughout.
+	if got := udpEasyEasyPreOpenTTL(64, 0, true); got != 64 {
+		t.Fatalf("baseTTL=64 step 0 = %d, want 64", got)
+	}
+
+	// Shifted +100 port TTL (steps 4..8):
+	// Client: 7, 7, 7, 64, 64
+	// Server: 7, 7, 64, 64, 64
+	wantShiftClient := []int{7, 7, 7, 64, 64}
+	wantShiftServer := []int{7, 7, 64, 64, 64}
+	for idx := range wantShiftClient {
+		step := 4 + idx
+		if got := udpEasyShiftTTL(5, step, true); got != wantShiftClient[idx] {
+			t.Fatalf("client shift step %d = %d, want %d", step, got, wantShiftClient[idx])
+		}
+		if got := udpEasyShiftTTL(5, step, false); got != wantShiftServer[idx] {
+			t.Fatalf("server shift step %d = %d, want %d", step, got, wantShiftServer[idx])
+		}
+	}
+	if got := udpEasyShiftTTL(64, 4, true); got != 64 {
+		t.Fatalf("shift baseTTL=64 step 4 = %d, want 64", got)
+	}
+
+	// A server told not to use short TTLs stays silent until its full-TTL phase.
+	for step, want := range []int{0, 0, 64, 64} {
+		if got := udpEasyEasyPreOpenTTL(64, step, false); got != want {
+			t.Fatalf("server baseTTL=64 step %d = %d, want %d", step, got, want)
+		}
+		if got := udpEasyShiftTTL(64, 4+step, false); got != want {
+			t.Fatalf("server shift baseTTL=64 step %d = %d, want %d", 4+step, got, want)
+		}
+	}
+}
+
+func TestUDPPreOpenBaseTTL(t *testing.T) {
+	for _, tc := range []struct {
+		clientTTL, shortTTL int
+		isClient            bool
+		want                int
+	}{
+		{5, 5, true, 5},
+		{10, 5, true, 10}, // multi-exit client
+		{64, 64, true, 64},
+		{64, 5, false, 5},
+		{64, 32, false, udpServerPreOpenMaxTTL},
+		{64, 64, false, 64},
+	} {
+		if got := udpPreOpenBaseTTL(tc.clientTTL, tc.shortTTL, tc.isClient); got != tc.want {
+			t.Errorf("udpPreOpenBaseTTL(%d, %d, %v) = %d, want %d", tc.clientTTL, tc.shortTTL, tc.isClient, got, tc.want)
+		}
+	}
+}
+
+func TestAutoP2PUDPEasyPreOpenSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		name, role       string
+		shortTTL, exits  int
+		want, wantAbsent string
+		firstAfter       time.Duration
+	}{
+		{"multi_exit_client_keeps_ttl_10", "C", 5, 2, "Sent PING(TTL=10)", "Sent PING(TTL=5)", 0},
+		{"server_with_full_ttl_waits_2s", "S", 64, 1, "Sent PING(TTL=64)", "", 1900 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ROLE_DEBUG", tc.role)
+			t.Setenv("GONC_NO_LAN_PROBE", "1")
+			oldTTL := PunchingShortTTL
+			PunchingShortTTL = tc.shortTTL
+			t.Cleanup(func() { PunchingShortTTL = oldTTL })
+
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			port := strconv.Itoa(reserveFreeShiftedUDPPort(t, "127.0.0.1"))
+			info := &P2PAddressInfo{
+				Network:  "udp4",
+				LocalLAN: net.JoinHostPort("127.0.0.1", port), LocalNAT: net.JoinHostPort("198.51.100.1", port), LocalNATType: "easy",
+				RemoteLAN: "192.0.2.1:40000", RemoteNAT: peer.LocalAddr().String(), RemoteNATType: "easy",
+			}
+
+			start := time.Now()
+			first := make(chan time.Duration, 1)
+			go func() {
+				if _, _, err := peer.ReadFromUDP(make([]byte, 64)); err == nil {
+					first <- time.Since(start)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cancel()
+			var logs bytes.Buffer
+			conn, _, _, _ := Auto_P2P_UDP_NAT_Traversal(ctx, "udp4", tc.name, info, &P2PSessionContext{LocalPublicIPv4Count: tc.exits}, 0, nil, &logs)
+			if conn != nil {
+				conn.Close()
+			}
+			if !strings.Contains(logs.String(), tc.want) || (tc.wantAbsent != "" && strings.Contains(logs.String(), tc.wantAbsent)) {
+				t.Fatalf("want %q and not %q in logs:\n%s", tc.want, tc.wantAbsent, logs.String())
+			}
+			select {
+			case got := <-first:
+				if got < tc.firstAfter {
+					t.Fatalf("first packet after %s, want at least %s", got, tc.firstAfter)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("peer received no packet")
+			}
+		})
+	}
+}
+
+func TestCanUseEasyUDPPortShift(t *testing.T) {
+	caps := []string{CapUDPBidiPunch, CapUDPEasyPortShift}
+	sess := &P2PSessionContext{LocalCaps: caps, RemoteCaps: caps}
+	portPreserving := &P2PAddressInfo{
+		Network:       "udp4",
+		LocalLAN:      "10.99.0.200:35825",
+		LocalNAT:      "221.232.104.180:35825",
+		LocalNATType:  "easy",
+		RemoteLAN:     "172.16.88.36:35830",
+		RemoteNAT:     "183.34.165.45:35830",
+		RemoteNATType: "easy",
+	}
+
+	if !canUseEasyUDPPortShift(portPreserving, sess, false, false, false) {
+		t.Fatal("expected WAN port-preserving easy-vs-easy with caps to enable port shift")
+	}
+	if canUseEasyUDPPortShift(portPreserving, sess, true, false, false) {
+		t.Fatal("same-LAN should not enable port shift")
+	}
+	if canUseEasyUDPPortShift(portPreserving, sess, false, true, false) {
+		t.Fatal("relay mode should not enable port shift")
+	}
+
+	nonPreserving := *portPreserving
+	nonPreserving.RemoteNAT = "183.34.165.45:40000"
+	if canUseEasyUDPPortShift(&nonPreserving, sess, false, false, false) {
+		t.Fatal("non-port-preserving easy NAT should not enable +100 port shift")
+	}
+
+	noCapSess := &P2PSessionContext{LocalCaps: caps, RemoteCaps: []string{CapUDPBidiPunch}}
+	if canUseEasyUDPPortShift(portPreserving, noCapSess, false, false, false) {
+		t.Fatal("peer without CapUDPEasyPortShift should not enable port shift")
+	}
+}
+
+func reserveFreeShiftedUDPPort(t *testing.T, ip string) int {
+	t.Helper()
+	for attempt := 0; attempt < 64; attempt++ {
+		c1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := c1.LocalAddr().(*net.UDPAddr).Port
+		sp := incPort(p, 100)
+		c2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip), Port: sp})
+		c1.Close()
+		if err != nil {
+			continue
+		}
+		c2.Close()
+		return p
+	}
+	t.Fatalf("failed to reserve free (port, port+100) pair on %s", ip)
+	return 0
+}
+
+func TestAutoP2PUDPEasyPortShiftRecoversWhenPrimaryBlacklisted(t *testing.T) {
+	t.Setenv("GONC_NO_LAN_PROBE", "1")
+	oldTTL := PunchingShortTTL
+	PunchingShortTTL = 5
+	t.Cleanup(func() { PunchingShortTTL = oldTTL })
+
+	// Bind separate 127.0.x.1 loopback subnets so CompareP2PAddresses treats them as WAN easy-vs-easy.
+	// Only the shifted (+100) ports have a loopback relay; the primary ports are blackholed.
+	pA := reserveFreeShiftedUDPPort(t, "127.0.1.1")
+	pB := reserveFreeShiftedUDPPort(t, "127.0.2.1")
+	spA := incPort(pA, 100)
+	spB := incPort(pB, 100)
+
+	// Verify 127.0.x.1 loopback binding works on this OS (some macOS setups lack extra 127.0.x.y aliases).
+	relayToB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 3, 1), Port: spB})
+	if err != nil {
+		t.Skipf("loopback alias 127.0.3.1 unavailable: %v", err)
+	}
+	defer relayToB.Close()
+	relayToA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 4, 1), Port: spA})
+	if err != nil {
+		t.Skipf("loopback alias 127.0.4.1 unavailable: %v", err)
+	}
+	defer relayToA.Close()
+
+	// Forward shifted packets between A (127.0.1.1:spA) and B (127.0.2.1:spB).
+	targetA := &net.UDPAddr{IP: net.IPv4(127, 0, 1, 1), Port: spA}
+	targetB := &net.UDPAddr{IP: net.IPv4(127, 0, 2, 1), Port: spB}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := relayToB.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = relayToA.WriteToUDP(buf[:n], targetB)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := relayToA.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = relayToB.WriteToUDP(buf[:n], targetA)
+		}
+	}()
+
+	caps := []string{CapUDPBidiPunch, CapUDPEasyPortShift}
+	sessA := &P2PSessionContext{LocalCaps: caps, RemoteCaps: caps}
+	sessB := &P2PSessionContext{LocalCaps: caps, RemoteCaps: caps}
+	infoA := &P2PAddressInfo{
+		Network:       "udp4",
+		LocalLAN:      net.JoinHostPort("127.0.1.1", strconv.Itoa(pA)),
+		LocalNAT:      net.JoinHostPort("198.51.100.1", strconv.Itoa(pA)),
+		LocalNATType:  "easy",
+		RemoteLAN:     net.JoinHostPort("127.0.2.1", strconv.Itoa(pB)),
+		RemoteNAT:     net.JoinHostPort("127.0.3.1", strconv.Itoa(pB)),
+		RemoteNATType: "easy",
+	}
+	infoB := &P2PAddressInfo{
+		Network:       "udp4",
+		LocalLAN:      net.JoinHostPort("127.0.2.1", strconv.Itoa(pB)),
+		LocalNAT:      net.JoinHostPort("203.0.113.1", strconv.Itoa(pB)),
+		LocalNATType:  "easy",
+		RemoteLAN:     net.JoinHostPort("127.0.1.1", strconv.Itoa(pA)),
+		RemoteNAT:     net.JoinHostPort("127.0.4.1", strconv.Itoa(pA)),
+		RemoteNATType: "easy",
+	}
+	for oct := 1; oct < 250 && SelectRole(infoA, sessA) == SelectRole(infoB, sessB); oct++ {
+		infoB.LocalNAT = net.JoinHostPort(fmt.Sprintf("203.0.113.%d", oct), strconv.Itoa(pB))
+	}
+	if SelectRole(infoA, sessA) == SelectRole(infoB, sessB) {
+		t.Fatal("failed to pick complementary roles for test fixture")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var logsA, logsB bytes.Buffer
+	resA := make(chan traversalResult, 1)
+	resB := make(chan traversalResult, 1)
+	go func() {
+		conn, _, _, err := Auto_P2P_UDP_NAT_Traversal(ctx, "udp4", "easy-shift-test", infoA, sessA, 0, nil, &logsA)
+		resA <- traversalResult{conn: conn, err: err}
+	}()
+	go func() {
+		conn, _, _, err := Auto_P2P_UDP_NAT_Traversal(ctx, "udp4", "easy-shift-test", infoB, sessB, 0, nil, &logsB)
+		resB <- traversalResult{conn: conn, err: err}
+	}()
+
+	gotA := <-resA
+	gotB := <-resB
+	if gotA.err != nil || gotB.err != nil {
+		t.Fatalf("expected shifted port recovery to succeed: A=%v B=%v\nlogsA:\n%s\nlogsB:\n%s", gotA.err, gotB.err, logsA.String(), logsB.String())
+	}
+	defer gotA.conn.Close()
+	defer gotB.conn.Close()
+
+	if !strings.Contains(logsA.String(), "(port-shift)") || !strings.Contains(logsB.String(), "(port-shift)") {
+		t.Fatalf("expected port-shift connection logs:\nlogsA:\n%s\nlogsB:\n%s", logsA.String(), logsB.String())
+	}
+
+	// Verify application data flows both ways over the recovered shifted ports.
+	if _, err := gotA.conn.Write([]byte("ping-shift")); err != nil {
+		t.Fatalf("write A->B: %v", err)
+	}
+	_ = gotB.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 32)
+	n, err := gotB.conn.Read(buf)
+	if err != nil || string(buf[:n]) != "ping-shift" {
+		t.Fatalf("read B got %q err=%v", string(buf[:n]), err)
+	}
+	if _, err := gotB.conn.Write([]byte("pong-shift")); err != nil {
+		t.Fatalf("write B->A: %v", err)
+	}
+	_ = gotA.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = gotA.conn.Read(buf)
+	if err != nil || string(buf[:n]) != "pong-shift" {
+		t.Fatalf("read A got %q err=%v", string(buf[:n]), err)
 	}
 }

@@ -49,9 +49,18 @@ func SetUDPTTL(pconn net.PacketConn, ttl int) error {
 		return fmt.Errorf("get rawconn error: %v", err)
 	}
 
+	isIPv6 := false
+	if laddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && laddr.IP != nil && laddr.IP.To4() == nil {
+		isIPv6 = true
+	}
+
 	var sockErr error
 	err = rawConn.Control(func(fd uintptr) {
-		sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL, ttl)
+		if isIPv6 {
+			sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl)
+			return
+		}
+		sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL, ttl)
 	})
 	if sockErr != nil {
 		return sockErr

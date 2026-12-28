@@ -8,16 +8,26 @@
 2. **600 并发突发无节拍**：UDP 与 TCP 的随机端口碰撞在 1ms 内瞬发 600 个包/连接，易触发家用路由器、光猫或运营商 CGNAT 的微突发丢包与 SYN Flood 限速；同时 UDP RDP 多批次之间未做目标端口去重。
 3. **公网 TCP `easy vs easy` 失败后拖延过久**：直连失败后仍打满 3 轮随机端口，拉长了切换到 UDP 轮次的等待时间。
 
-本次优化在**零线协议变更、100% 向后兼容旧版 `gonc`** 的前提下，统一修复上述问题并将版本升级至 `v2.6.19`。UDP 客户端短 TTL 策略不在本次优化中调整，沿用双向确认打洞（`19b3cc9`）以来的递增逻辑，与 `v2.6.17` 的实际差异见第 1 节。
+本次优化在**不改变 UDP/TCP 握手报文格式、向后兼容旧版 `gonc`** 的前提下，统一修复上述问题并将版本升级至 `v2.6.19`。UDP 短 TTL 策略同步调整为双端预开洞，并新增一个协商能力位 `udp-easy-port-shift`，详见第 1 节。
 
 ---
 
 ## 修改详情
 
-### 1. UDP 客户端短 TTL 策略（递增）
+### 1. UDP 短 TTL 与双端拉黑防护策略
 
-- Client 初始 `ttl = PunchingShortTTL`（默认 `5`，多公网 IPv4 出口默认 `10`），前 3 次 PING 保持初始值，之后每次 PING 或每批随机端口探测前按 `min(ttl+2, 64)` 递增；Relay 模式与 Server 角色固定 `64`。
-- **与 `v2.6.17` 的差异**：`v2.6.17` 的普通 PING（`easy vs easy`、同局域网）只在日志中显示递增值，socket 实际一直使用初始 TTL；自 `19b3cc9` 起，`sendPing` 会把递增值真正设置到 socket（默认依次为 `5, 5, 5, 7, 9, 11, 13, 15`）。随机端口批次（RSP / RDP）的 TTL 与 `v2.6.17` 一致。
+- **策略 1（所有公网非 Relay UDP：双端对称小 TTL 预开洞，零协议变更、100% 兼容旧版）**：
+  - 涉及 `easyp2p/udp_punch.go`（`udpEasyEasyPreOpenTTL`）、`easyp2p/p2p.go`
+  - **公网 `easy vs easy`**：Server 不再前 2 秒静默关门，而是与 Client 同时在 `t=0s` 发 `TTL=min(baseTTL, 3)`、`t=1s` 发 `TTL=baseTTL`（默认 `5`），双端各自先打开本地防火墙且不触碰对端；`t=2s` Server 切至 `TTL=64`（Client 仍发 `baseTTL`），`t=3s+` 双端均发 `TTL=64`。
+  - **公网非 `easy`（`hard / symm` 组合）**：当 `baseTTL < 64` 时，Server 在前 2 秒等待期内同步在主端口发 2 包短 TTL（`t=0s: min(baseTTL, 3)`、`t=1s: baseTTL`）预开本端防火墙，然后在 `t=2s` 恢复 `TTL=64` 进入原主循环（保持 `t=5s` 启动 RDP/RSP 的原有节奏不变）；Client `t=0s` 同样用 `min(baseTTL, 3)`、`t=1..2s` 用 `baseTTL`、`t>=3s` 保持原有 `min(ttl+2, 64)` 递增逻辑（如 RSP 批次 `7, 9`）。
+  - **`baseTTL` 取值（`udpPreOpenBaseTTL`）**：Client 沿用原有取值（默认 `5`，多公网 IPv4 出口默认 `10`，因其 NAT 可能在更远跳数）；Server 取 `PunchingShortTTL` 但上限为 `10`，避免较大的 `-punch-short-ttl` 提前打到对端。Server 设为 `>= 64` 时不发短 TTL 包：主端口前 2 秒（`+100` 端口为 `t=4s, 5s`）保持静默，之后直接发 `TTL=64`。
+  - **同局域网与 Relay**：保持原有行为不变。
+  - **IPv6 Hop Limit 支持**：`netx.SetUDPTTL` 同步补齐 IPv6 的 `IPPROTO_IPV6 / IPV6_UNICAST_HOPS`（Windows 与 Unix 均支持），且在短 TTL（`< 64`）设置失败时跳过发送，避免意外发满跳数包。
+- **策略 2（公网 `easy vs easy`：`t=4s` 切换 `+100` 干净端口逃生舱，通过能力位 `udp-easy-port-shift` 协商）**：
+  - 涉及 `easyp2p/udp_punch.go`（`udpEasyShiftTTL`、`canUseEasyUDPPortShift`）、`easyp2p/p2p.go`（`CapUDPEasyPortShift`）
+  - 仅在双端同时支持 `udp-bidi-punch` 与 `udp-easy-port-shift`、且双方均为端口保真型 `easy`（`LAN 端口 == NAT 端口`）时启用；启用时该轮总超时由 `8s` 放宽至 `10s`（正常 2 秒直连成功无感知）。
+  - 前 4 秒（`t=0..3s`）原端口直连成功时**完全不触发**（零额外开销）；
+  - 若 `t=4s` 原 5 元组仍未建连（疑似被严格防火墙拉黑或映射失效），双端在保留原 socket 的同时，并行打开全新的 `localPort+100 -> remotePort+100` 端口对（含端口匹配的 `RemoteUDP4NATAlternative`）：`t=4s, 5s` 双端拥有完整 2 秒预开洞窗口发 `TTL=max(baseTTL+2, 7)`（与主端口同样可容忍 1.5s+ 启动时差），`t=6s` Server 切 `TTL=64`，`t=7s+` 双端发 `TTL=64`，复用同一套双向 `PING/PONG/ACK` 仲裁机制，建连日志标记 `(port-shift)`。
 
 ### 2. UDP 与 TCP 并发突发微节拍（Micro-pacing）
 
@@ -29,7 +39,7 @@
   - UDP `sendRDPPing`、UDP `sendRSPPing`
   - TCP `randomDstPort`（RDP）、TCP `randomSrcPort`（RSP）
 - **对总耗时与时序的影响**：
-  - UDP 整轮总超时不变（`easy vs easy` / LAN 仍为 `8s`，含 `hard/symm` 仍为 `18s`）；RSP 的节拍被包含在 `7s` 的 `ctxRSP` 窗口内，RDP 的批次等待通过 `udpRDPBatchWait` 扣除本批 `sendRDPPing()` 实际耗时（避免在 Windows 15.6ms 时钟粒度下累积延迟把第 4 批挤出 `18s` 窗口），两者的总批次数与发包量均不变。
+  - UDP 整轮总超时不变（`easy vs easy` / LAN 仍为 `8s`，含 `hard/symm` 仍为 `18s`；仅启用 `+100` 端口逃生时为 `10s`，见第 1 节）；RSP 的节拍被包含在 `7s` 的 `ctxRSP` 窗口内，RDP 的批次等待通过 `udpRDPBatchWait` 扣除本批 `sendRDPPing()` 实际耗时（避免在 Windows 15.6ms 时钟粒度下累积延迟把第 4 批挤出 `18s` 窗口），两者的总批次数与发包量均不变。
   - TCP Passive 在 `t = 2.0s` 启动，`~2.24s` 发完 600 个 RDP，距离 Active `t = 2.8s` 启动仍有 `~0.56s` 余量，不影响相位对齐。
 
 ### 3. UDP RDP 跨批次目标端口去重
@@ -73,8 +83,9 @@
 
 ## 兼容性与测试覆盖
 
-- **向后兼容**：不修改任何 MQTT 信令、能力位或 UDP/TCP 握手报文格式；与旧版对端互通时，微节拍与 `2800ms` 相位等待均可直接生效。
+- **向后兼容**：不修改 MQTT 信令流程或 UDP/TCP 握手报文格式；仅新增能力位 `udp-easy-port-shift`，旧版对端不声明该能力时不启用 `+100` 端口逃生。与旧版对端互通时，双端短 TTL 预开洞、微节拍与 `2800ms` 相位等待均可直接生效。
 - **同局域网行为不变**：`inSameLAN == true` 时 `activeDialDelay == 0` 且不进入 `randomSrcPort` / `randomDstPort`。
 - **新增 / 更新单元测试**：
-  - `easyp2p/udp_punch_test.go`：`TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches`、`TestTCPRandomPunchMaxRounds`、`TestPaceUDPPunchBurstCancelsPromptly`、`TestUDPRDPBatchWaitAbsorbsPacingDuration`、`TestUDPPunchRetainsEarlierBatchAndPreservesLogs`
+  - `easyp2p/udp_punch_test.go`：`TestGenerateUniqueRandomPortsDeduplicatesAcrossBatches`、`TestTCPRandomPunchMaxRounds`、`TestPaceUDPPunchBurstCancelsPromptly`、`TestUDPRDPBatchWaitAbsorbsPacingDuration`、`TestUDPPunchRetainsEarlierBatchAndPreservesLogs`、`TestUDPEasyEasyPreOpenAndShiftTTL`、`TestUDPPreOpenBaseTTL`、`TestAutoP2PUDPEasyPreOpenSchedule`、`TestCanUseEasyUDPPortShift`、`TestAutoP2PUDPEasyPortShiftRecoversWhenPrimaryBlacklisted`
   - `easyp2p/p2p_tcp_delay_test.go`：`TestTCPRSPBurstDelayFollowsPassiveStagger`
+  - `netx/control_ttl_test.go`：`TestSetUDPTTLSupportsIPv4AndIPv6`
