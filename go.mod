@@ -6,7 +6,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/eclipse/paho.mqtt.golang v1.5.1
 	github.com/hashicorp/yamux v0.1.2
-	github.com/klauspost/compress v1.20.1
+	github.com/klauspost/compress v1.20.5
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/stun/v3 v3.1.6
