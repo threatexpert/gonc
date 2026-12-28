@@ -8,7 +8,7 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	github.com/klauspost/compress v1.20.1
 	github.com/mdp/qrterminal/v3 v3.2.1
-	github.com/pion/dtls/v3 v3.1.10
+	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/stun/v3 v3.1.6
 	github.com/pkg/errors v0.9.1
 	github.com/threatexpert/go-winpty v1.0.3
