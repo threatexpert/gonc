@@ -1,10 +1,11 @@
 package httpfileshare
 
 import (
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"runtime"
 	"sync"
 
@@ -63,7 +64,44 @@ func manifestHashSize(fileSize, blockSize, limitSize int64) int64 {
 	return hashSize
 }
 
-func blake3BlockHashes(file fs.File, fileSize, blockSize int64) ([]blake3ManifestBlockRecord, error) {
+var errManifestRead = errors.New("source read failed during manifest generation")
+
+const manifestReadErrorRecord = "manifest_read_error"
+
+// Stream ordered batches using the existing NDJSON block format. Bound the
+// work between flushes so slow disks report progress and cancellation promptly.
+func streamManifestBlocks(ctx context.Context, file io.Reader, size, blockSize int64, writeBatch func([]blake3ManifestBlockRecord) error) error {
+	const batchBlocks = 2 * maxManifestHashWorkers
+	for offset := int64(0); offset < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		length := min(size-offset, batchBlocks*blockSize)
+		// Give the receiver a first byte count after one block, even on slow disks.
+		if offset == 0 {
+			length = min(length, blockSize)
+		}
+		reader := file
+		if at, ok := file.(io.ReaderAt); ok {
+			reader = io.NewSectionReader(at, offset, length)
+		}
+		blocks, err := blake3BlockHashes(reader, length, blockSize)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errManifestRead, err)
+		}
+		for i := range blocks {
+			blocks[i].Offset += offset
+			blocks[i].Index += int(offset / blockSize)
+		}
+		if err := writeBatch(blocks); err != nil {
+			return err
+		}
+		offset += length
+	}
+	return nil
+}
+
+func blake3BlockHashes(file io.Reader, fileSize, blockSize int64) ([]blake3ManifestBlockRecord, error) {
 	if fileSize < 0 {
 		return nil, fmt.Errorf("negative file size")
 	}

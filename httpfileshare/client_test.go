@@ -380,10 +380,12 @@ func TestDownloadFileBlake3RepairDirtyPrefixPlusMissingTailIgnoresTailForThresho
 
 	var mu sync.Mutex
 	var rangeHeaders []string
-	var fullDownloads int
+	var fullDownloads, manifests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		if r.URL.Query().Get("manifest") != blake3ManifestAlgo {
+		if r.URL.Query().Get("manifest") == blake3ManifestAlgo {
+			manifests++
+		} else {
 			if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
 				rangeHeaders = append(rangeHeaders, rangeHeader)
 			} else {
@@ -418,6 +420,9 @@ func TestDownloadFileBlake3RepairDirtyPrefixPlusMissingTailIgnoresTailForThresho
 	assertFileBody(t, localPath, remoteBody)
 	mu.Lock()
 	defer mu.Unlock()
+	if manifests != 1 {
+		t.Fatalf("manifest requests = %d, want one prefix", manifests)
+	}
 	wantRanges := []string{
 		fmt.Sprintf("bytes=%d-%d", 0, 8*1024*1024-1),
 		fmt.Sprintf("bytes=%d-%d", 16*1024*1024, len(remoteBody)-1),
@@ -567,6 +572,22 @@ func TestDownloadFileBlake3RepairLogsPlanAndCompletion(t *testing.T) {
 	}
 }
 
+func TestRepairLogEscapesServerPaths(t *testing.T) {
+	const path = "/file\n\x1b[31m.bin"
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	var logs bytes.Buffer
+	client, err := NewClient(ClientConfig{ServerURL: srv.URL, LocalDir: t.TempDir(), Concurrency: 1,
+		LogLevel: LogLevelRepair, LoggerOutput: &logs, ProgressOutput: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.repairFileWithBlake3(context.Background(), srv.Client(), srv.URL, "local.bin", FileInfo{Path: path, Size: 128 << 20}, 1)
+	if err != nil || strings.Contains(logs.String(), "\x1b") || !strings.Contains(logs.String(), fmt.Sprintf("%q", path)) {
+		t.Fatalf("err=%v unsafe log %q", err, logs.String())
+	}
+}
+
 func TestLogLevelRepairDoesNotLogGeneralInfo(t *testing.T) {
 	var logs bytes.Buffer
 	client, err := NewClient(ClientConfig{
@@ -690,5 +711,30 @@ func assertFileBody(t *testing.T, path string, want []byte) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("local body mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+// A dirty block touching the missing suffix becomes one HTTP range, but
+// only the bytes of the dirty block count against the repair threshold.
+func TestDirtyBytesExcludeAdjacentMissingTail(t *testing.T) {
+	b := int64(minManifestBlockSize)
+	body := testBytes(int(5*b + 37))
+	blocks, err := blake3BlockHashes(bytes.NewReader(body), 3*b, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := body[:2*b+31]
+	local[b] ^= 1
+	path := filepath.Join(t.TempDir(), "tail.bin")
+	if err := os.WriteFile(path, local, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := &blake3Manifest{Size: int64(len(body)), BlockSize: b, ManifestSize: 3 * b, Blocks: blocks}
+	plan, err := new(Client).planBlake3Repair(context.Background(), path, int64(len(local)), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DirtyBytes != b || plan.DirtyRangeCount != 1 || plan.TransferBytes != m.Size-b || len(plan.Ranges) != 1 || plan.Ranges[0].Offset != b {
+		t.Fatalf("wrong dirty bytes or merged tail: %+v", plan)
 	}
 }

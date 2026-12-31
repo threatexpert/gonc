@@ -587,11 +587,11 @@ func (c *Client) downloadFile(ctx context.Context, httpClient *http.Client, file
 			if repaired {
 				return ApplyPermissions(c.absLocalDownloadRoot, localFilePath, fileInfo.Mode, false)
 			}
-			c.logRepair("BLAKE3 repair unavailable or inefficient for %s; re-downloading full file", localFilePath)
+			c.logRepair("BLAKE3 repair unavailable or inefficient for %q; re-downloading full file", localFilePath)
 			if err := c.downloadFullFile(ctx, httpClient, downloadURL, localFilePath, fileInfo); err != nil {
 				return err
 			}
-			c.logRepair("Full download completed for %s: downloaded %s", localFilePath, formatBytes(fileInfo.Size))
+			c.logRepair("Full download completed for %q: downloaded %s", localFilePath, formatBytes(fileInfo.Size))
 			return nil
 		}
 
@@ -699,37 +699,33 @@ func (c *Client) repairFileWithBlake3(ctx context.Context, httpClient *http.Clie
 	if localFileSize < fileInfo.Size {
 		manifestLimitSize = localFileSize
 	}
+	if fileInfo.Size >= 128<<20 {
+		c.logRepair("Waiting for remote BLAKE3 manifest for %q", fileInfo.Path)
+	}
 	manifest, err := c.fetchBlake3Manifest(ctx, httpClient, downloadURL, manifestLimitSize)
 	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, errManifestRead) {
+			c.logRepair("Remote read failed while checking %q; falling back to full download", localFilePath)
+			return false, nil
+		}
 		if errors.Is(err, errBlake3ManifestUnsupported) {
-			c.logRepair("Repair check unavailable for %s: server does not provide BLAKE3 manifest; falling back to full download", localFilePath)
+			c.logRepair("Repair check unavailable for %q: server does not provide BLAKE3 manifest; falling back to full download", localFilePath)
 			return false, nil
 		}
 		return false, err
 	}
 	if manifest.Size != fileInfo.Size || !manifest.ModTime.Equal(fileInfo.ModTime) {
-		c.logVerbose("Using fresh manifest metadata for %s: size=%d, mod_time=%s", fileInfo.Path, manifest.Size, manifest.ModTime.Format(time.RFC3339Nano))
+		c.logVerbose("Using fresh manifest metadata for %q: size=%d, mod_time=%s", fileInfo.Path, manifest.Size, manifest.ModTime.Format(time.RFC3339Nano))
 		fileInfo.Size = manifest.Size
 		fileInfo.ModTime = manifest.ModTime
 	}
 
-	plan, err := c.planBlake3Repair(localFilePath, localFileSize, manifest)
+	plan, err := c.planBlake3Repair(ctx, localFilePath, localFileSize, manifest)
 	if err != nil {
 		return false, err
-	}
-	if manifestLimitSize > 0 && plan.Kind != repairPlanTailResume {
-		manifest, err = c.fetchBlake3Manifest(ctx, httpClient, downloadURL, 0)
-		if err != nil {
-			if errors.Is(err, errBlake3ManifestUnsupported) {
-				c.logRepair("Repair check unavailable for %s: server does not provide full BLAKE3 manifest; falling back to full download", localFilePath)
-				return false, nil
-			}
-			return false, err
-		}
-		plan, err = c.planBlake3Repair(localFilePath, localFileSize, manifest)
-		if err != nil {
-			return false, err
-		}
 	}
 	summary := repairSummary{
 		localSize:       localFileSize,
@@ -758,7 +754,7 @@ func (c *Client) repairFileWithBlake3(ctx context.Context, httpClient *http.Clie
 		if manifest.Size > 0 {
 			c.progressTracker.AddBytesDownloaded(manifest.Size)
 		}
-		c.logRepair("Repair completed for %s: no range download, final size %s", localFilePath, formatBytes(manifest.Size))
+		c.logRepair("Repair completed for %q: no range download, final size %s", localFilePath, formatBytes(manifest.Size))
 		return true, nil
 	}
 
@@ -795,7 +791,7 @@ func (c *Client) repairFileWithBlake3(ctx context.Context, httpClient *http.Clie
 	if err := os.Chtimes(localFilePath, time.Now(), manifest.ModTime); err != nil {
 		c.logInfo("Warning: Could not set modification time for %s: %v", localFilePath, err)
 	}
-	c.logRepair("Repair completed for %s: %d range request(s), downloaded %s, final size %s", localFilePath, len(plan.Ranges), formatBytes(plan.TransferBytes), formatBytes(manifest.Size))
+	c.logRepair("Repair completed for %q: %d range request(s), downloaded %s, final size %s", localFilePath, len(plan.Ranges), formatBytes(plan.TransferBytes), formatBytes(manifest.Size))
 	return true, nil
 }
 
@@ -834,10 +830,14 @@ func (c *Client) logRepairPlan(localFilePath string, summary repairSummary, acti
 
 	switch action {
 	case "full-download":
-		c.logRepair("Repair check for %s: kind=%s local=%s remote=%s, %d dirty range(s) totaling %s, download %s in %d range request(s); full download selected",
-			localFilePath, summary.kind, formatBytes(summary.localSize), formatBytes(summary.remoteSize), summary.dirtyRangeCount, formatBytes(summary.dirtySize), formatBytes(summary.transferSize), summary.rangeCount)
+		reason := "dirty bytes exceed 50% of remote size"
+		if summary.dirtyRangeCount > maxRepairRangeCount {
+			reason = fmt.Sprintf("dirty ranges exceed %d", maxRepairRangeCount)
+		}
+		c.logRepair("Repair check for %q: kind=%s local=%s remote=%s, %d dirty range(s) totaling %s, download %s in %d range request(s); full download selected (%s)",
+			localFilePath, summary.kind, formatBytes(summary.localSize), formatBytes(summary.remoteSize), summary.dirtyRangeCount, formatBytes(summary.dirtySize), formatBytes(summary.transferSize), summary.rangeCount, reason)
 	default:
-		c.logRepair("Repair plan for %s: kind=%s local=%s remote=%s, keep %s, download %s in %d range request(s), dirty %s in %d range(s), truncate %s",
+		c.logRepair("Repair plan for %q: kind=%s local=%s remote=%s, keep %s, download %s in %d range request(s), dirty %s in %d range(s), truncate %s",
 			localFilePath, summary.kind, formatBytes(summary.localSize), formatBytes(summary.remoteSize), formatBytes(retainedSize), formatBytes(summary.transferSize), summary.rangeCount, formatBytes(summary.dirtySize), summary.dirtyRangeCount, formatBytes(summary.truncateSize))
 	}
 }
@@ -893,6 +893,7 @@ func (c *Client) fetchBlake3Manifest(ctx context.Context, httpClient *http.Clien
 
 	scanner := bufio.NewScanner(reader)
 	var manifest blake3Manifest
+	lastReport := time.Now()
 	seenHeader := false
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -928,6 +929,8 @@ func (c *Client) fetchBlake3Manifest(ctx context.Context, httpClient *http.Clien
 			manifest.BlockSize = normalizeManifestBlockSize(header.BlockSize)
 			manifest.ManifestSize = header.ManifestSize
 			manifest.LimitSize = header.LimitSize
+		case manifestReadErrorRecord:
+			return nil, errManifestRead
 		case "block":
 			if !seenHeader {
 				return nil, errBlake3ManifestUnsupported
@@ -937,6 +940,14 @@ func (c *Client) fetchBlake3Manifest(ctx context.Context, httpClient *http.Clien
 				return nil, err
 			}
 			manifest.Blocks = append(manifest.Blocks, block)
+			if time.Since(lastReport) >= 2*time.Second {
+				total := manifest.ManifestSize
+				if total == 0 {
+					total = manifest.Size
+				}
+				c.logRepair("Remote verification for %q: %s / %s", manifest.Path, formatBytes(block.Offset+block.Size), formatBytes(total))
+				lastReport = time.Now()
+			}
 		default:
 			return nil, errBlake3ManifestUnsupported
 		}
@@ -947,11 +958,14 @@ func (c *Client) fetchBlake3Manifest(ctx context.Context, httpClient *http.Clien
 	if !seenHeader {
 		return nil, errBlake3ManifestUnsupported
 	}
-	if manifest.BlockSize <= 0 && manifest.Size > 0 {
+	if manifest.BlockSize <= 0 {
 		return nil, errBlake3ManifestUnsupported
 	}
-	if manifest.ManifestSize <= 0 {
+	if manifest.ManifestSize == 0 {
 		manifest.ManifestSize = manifest.Size
+	}
+	if manifest.ManifestSize < manifest.Size && (limitSize <= 0 || manifest.ManifestSize < limitSize || manifest.ManifestSize%manifest.BlockSize != 0) {
+		return nil, errBlake3ManifestUnsupported
 	}
 	count := manifest.ManifestSize / manifest.BlockSize
 	if manifest.ManifestSize%manifest.BlockSize != 0 {
@@ -979,61 +993,54 @@ func (r repairRange) endInclusive() int64 {
 	return r.Offset + r.Size - 1
 }
 
-func (c *Client) planBlake3Repair(localFilePath string, localFileSize int64, manifest *blake3Manifest) (blake3RepairPlan, error) {
-	compareSize := localFileSize
-	if compareSize > manifest.ManifestSize {
-		compareSize = manifest.ManifestSize
+func (c *Client) planBlake3Repair(ctx context.Context, localFilePath string, localFileSize int64, manifest *blake3Manifest) (blake3RepairPlan, error) {
+	// Only complete local blocks can be reused. The missing suffix is
+	// downloaded unconditionally, so its hashes cannot change the plan.
+	compareSize := manifest.Size
+	if localFileSize < manifest.Size {
+		compareSize = localFileSize / manifest.BlockSize * manifest.BlockSize
 	}
-
 	localFile, err := os.Open(localFilePath)
 	if err != nil {
 		return blake3RepairPlan{}, err
 	}
 	defer localFile.Close()
 
-	localBlocks, err := blake3BlockHashes(localFile, compareSize, manifest.BlockSize)
+	if compareSize >= 128<<20 {
+		c.logRepair("Checking local blocks for %q (%s)", localFilePath, formatBytes(compareSize))
+	}
+	lastReport := time.Now()
+	var dirtyRanges []repairRange
+	err = streamManifestBlocks(ctx, localFile, compareSize, manifest.BlockSize, func(batch []blake3ManifestBlockRecord) error {
+		for _, block := range batch {
+			if block.Hash != manifest.Blocks[block.Index].Hash {
+				dirtyRanges = append(dirtyRanges, repairRange{Offset: block.Offset, Size: block.Size})
+			}
+		}
+		if time.Since(lastReport) >= 2*time.Second {
+			last := batch[len(batch)-1]
+			c.logRepair("Local verification for %q: %s / %s", localFilePath, formatBytes(last.Offset+last.Size), formatBytes(compareSize))
+			lastReport = time.Now()
+		}
+		return ctx.Err()
+	})
 	if err != nil {
 		return blake3RepairPlan{}, err
 	}
-
-	var ranges []repairRange
-	var dirtyRanges []repairRange
-	prefixEnd := (localFileSize / manifest.BlockSize) * manifest.BlockSize
-	if prefixEnd > manifest.Size {
-		prefixEnd = manifest.Size
-	}
-	prefixMatches := true
-	for _, remoteBlock := range manifest.Blocks {
-		needsDownload := remoteBlock.Offset+remoteBlock.Size > localFileSize
-		if !needsDownload {
-			if remoteBlock.Index >= len(localBlocks) {
-				needsDownload = true
-			} else {
-				localBlock := localBlocks[remoteBlock.Index]
-				needsDownload = localBlock.Size != remoteBlock.Size || localBlock.Hash != remoteBlock.Hash
-			}
-		}
-		if needsDownload {
-			repairRange := repairRange{Offset: remoteBlock.Offset, Size: remoteBlock.Size}
-			ranges = append(ranges, repairRange)
-			if remoteBlock.Offset < prefixEnd {
-				dirtyRanges = append(dirtyRanges, repairRange)
-			}
-		}
-		if remoteBlock.Offset+remoteBlock.Size <= prefixEnd && needsDownload {
-			prefixMatches = false
-		}
-	}
-
-	ranges = mergeRepairRanges(ranges)
 	dirtyRanges = mergeRepairRanges(dirtyRanges)
+	// Merging the tail may extend the final dirty range in place.
+	dirtyBytes := repairRangesSize(dirtyRanges)
+	ranges := dirtyRanges
+	if compareSize < manifest.Size {
+		ranges = append(ranges, repairRange{Offset: compareSize, Size: manifest.Size - compareSize})
+	}
+	ranges = mergeRepairRanges(ranges)
 
-	if localFileSize < manifest.Size && prefixMatches {
-		ranges = []repairRange{{Offset: prefixEnd, Size: manifest.Size - prefixEnd}}
+	if localFileSize < manifest.Size && len(dirtyRanges) == 0 {
 		return blake3RepairPlan{
 			Kind:          repairPlanTailResume,
 			Ranges:        ranges,
-			TransferBytes: manifest.Size - prefixEnd,
+			TransferBytes: manifest.Size - compareSize,
 		}, nil
 	}
 
@@ -1046,7 +1053,7 @@ func (c *Client) planBlake3Repair(localFilePath string, localFileSize int64, man
 		Kind:            kind,
 		Ranges:          ranges,
 		TransferBytes:   repairRangesSize(ranges),
-		DirtyBytes:      repairRangesSize(dirtyRanges),
+		DirtyBytes:      dirtyBytes,
 		DirtyRangeCount: len(dirtyRanges),
 	}, nil
 }
@@ -1079,14 +1086,16 @@ func mergeRepairRanges(ranges []repairRange) []repairRange {
 	return merged
 }
 
+const maxRepairRangeCount = 128
+
 func shouldRedownloadInsteadOfRepair(remoteSize, transferBytes int64, rangeCount int) bool {
 	if remoteSize == 0 {
 		return false
 	}
-	if rangeCount > 128 {
+	if rangeCount > maxRepairRangeCount {
 		return true
 	}
-	return transferBytes*2 > remoteSize
+	return transferBytes > remoteSize/2
 }
 
 var errRangeRepairUnsupported = errors.New("range repair unsupported")

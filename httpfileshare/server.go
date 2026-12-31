@@ -96,6 +96,13 @@ func (z *zstdWriter) Write(data []byte) (int, error) {
 	return z.Writer.Write(data)
 }
 
+func (z *zstdWriter) FlushError() error {
+	if err := z.Writer.Flush(); err != nil {
+		return err
+	}
+	return http.NewResponseController(z.ResponseWriter).Flush()
+}
+
 func (z *zstdWriter) WriteHeader(status int) {
 	z.Header().Del("Content-Length")
 	z.ResponseWriter.WriteHeader(status)
@@ -571,13 +578,6 @@ func (s *Server) serveBlake3ManifestFromSource(w http.ResponseWriter, r *http.Re
 	}
 	defer f.Close()
 
-	blocks, err := blake3BlockHashes(f, hashSize, blockSize)
-	if err != nil {
-		s.logger.Printf("Error computing BLAKE3 manifest for %s: %v", requestedPath, err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/x-ndjson")
 
 	encoder := json.NewEncoder(w)
@@ -593,18 +593,47 @@ func (s *Server) serveBlake3ManifestFromSource(w http.ResponseWriter, r *http.Re
 		header.ManifestSize = hashSize
 		header.LimitSize = limitSize
 	}
-	if err := encoder.Encode(header); err != nil {
-		s.logger.Printf("Error encoding BLAKE3 manifest header for %s: %v", requestedPath, err)
-		panic(http.ErrAbortHandler)
+	// Keep HTTP 500 available for read failures until the first batch is ready.
+	started := false
+	controller := http.NewResponseController(w)
+	writeBatch := func(blocks []blake3ManifestBlockRecord) error {
+		if !started {
+			started = true
+			if err := encoder.Encode(header); err != nil {
+				return err
+			}
+		}
+		for _, block := range blocks {
+			if err := encoder.Encode(block); err != nil {
+				return err
+			}
+		}
+		if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		return nil
 	}
-	for _, block := range blocks {
-		if err := encoder.Encode(block); err != nil {
-			s.logger.Printf("Error encoding BLAKE3 manifest block for %s: %v", requestedPath, err)
-			panic(http.ErrAbortHandler)
+	if hashSize == 0 {
+		err = writeBatch(nil)
+	} else {
+		err = streamManifestBlocks(r.Context(), f, hashSize, blockSize, writeBatch)
+	}
+	if err != nil && !started {
+		s.logger.Printf("Error computing BLAKE3 manifest for %s: %v", requestedPath, err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	if err != nil {
+		s.logger.Printf("Error streaming BLAKE3 manifest for %s: %v", requestedPath, err)
+		// A source failure is recoverable by a fresh GET. Older receivers
+		// reject unknown records and discard the entire partial manifest.
+		if errors.Is(err, errManifestRead) && r.Context().Err() == nil {
+			if encoder.Encode(map[string]string{"type": manifestReadErrorRecord}) == nil {
+				return
+			}
 		}
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
-		}
+		// A broken writer cannot carry a reliable error record.
+		panic(http.ErrAbortHandler)
 	}
 }
 

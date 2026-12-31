@@ -60,6 +60,81 @@ type unreadableManifestFile struct{ fs.File }
 
 func (unreadableManifestFile) Read([]byte) (int, error) { return 0, fs.ErrPermission }
 
+// Truncate only the first open, during the second batch. A full GET
+// must reopen the original source instead of reusing a partial manifest.
+type shortManifestSource struct {
+	FileSource
+	opens atomic.Int32
+}
+
+type shortManifestFile struct {
+	fs.File
+	reader io.Reader
+}
+
+func (f shortManifestFile) Read(p []byte) (int, error) { return f.reader.Read(p) }
+
+func (s *shortManifestSource) Open(path string) (fs.File, error) {
+	f, err := s.FileSource.Open(path)
+	if err != nil || s.opens.Add(1) != 1 {
+		return f, err
+	}
+	return shortManifestFile{File: f, reader: io.LimitReader(f, defaultManifestBlockSize)}, nil
+}
+
+func TestMidManifestReadFailureFallsBackToFullGET(t *testing.T) {
+	data := testBytes(int(defaultManifestBlockSize) + 17)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "data.bin"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	base, err := NewOSFileSource([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%t", compress), func(t *testing.T) {
+			source := &shortManifestSource{FileSource: base}
+			server, err := NewServer(ServerConfig{FileSource: source, EnableZstd: compress, LoggerOutput: io.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := server.zstdMiddleware(http.HandlerFunc(server.serveFilesFromSource))
+			var gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !r.URL.Query().Has("manifest") {
+					gets.Add(1)
+					if r.Header.Get("Range") != "" {
+						t.Error("partial manifest used for range repair")
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			dest := t.TempDir()
+			path := filepath.Join(dest, "data.bin")
+			if err := os.WriteFile(path, make([]byte, len(data)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			client, err := NewClient(ClientConfig{ServerURL: srv.URL, LocalDir: dest, Resume: true,
+				Concurrency: 1, NoCompress: !compress, ProgressOutput: io.Discard, LoggerOutput: &logs, LogLevel: LogLevelRepair})
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := FileInfo{Name: "data.bin", Path: "/data.bin", Size: int64(len(data)), ModTime: time.Unix(1700000000, 0)}
+			client.progressTracker.AddTotalBytes(info.Size)
+			if err := client.downloadFile(context.Background(), srv.Client(), info); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, data) || gets.Load() != 1 || !strings.Contains(logs.String(), "Remote read failed") {
+				t.Fatalf("read=%v full GETs=%d log=%s", err, gets.Load(), logs.String())
+			}
+		})
+	}
+}
+
 func TestManifestStreamingAndFailureRecovery(t *testing.T) {
 	root := t.TempDir()
 	cases := []struct {

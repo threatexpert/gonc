@@ -130,8 +130,23 @@ If the limited manifest proves that all complete local prefix blocks match,
 classify the plan as `TailResume` and download from the last complete block
 boundary to the remote file end. This does not require the full manifest.
 
-If the limited manifest does not prove a clean prefix, request a full manifest
-and classify the result as `SparseRepair` or full re-download.
+If a complete local block differs, reuse the same limited manifest and the
+same local scan. Merge adjacent dirty blocks, record their count and size,
+then add the missing suffix starting at the last complete local block boundary.
+The suffix always needs downloading, so its hashes cannot change the plan.
+Apply the existing sparse repair thresholds to dirty ranges before merging
+the suffix. Reject an incomplete response that omits reusable blocks.
+
+Senders flush the first block and subsequent ordered batches during hashing.
+Successful manifests retain their original format. Receivers can report the covered bytes as records
+arrive and show a waiting stage with older senders that buffer the manifest.
+Local verification progress is tracked separately from transfer bytes.
+
+A source read failure before the first block returns HTTP 500. After streaming
+has started, the server ends the response with `{"type":"manifest_read_error"}`.
+Discard the entire manifest and use a full GET. Older clients already reject
+unknown record types and fall back. A transport failure or cancellation still
+interrupts the request and must never validate a partial manifest.
 
 ## Repair Plan Kinds
 

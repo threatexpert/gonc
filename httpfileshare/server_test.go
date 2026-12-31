@@ -3,6 +3,7 @@ package httpfileshare
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -528,5 +529,42 @@ func TestSingleFileRootRecursiveListUsesFileNamePath(t *testing.T) {
 	}
 	if !strings.Contains(body, `"path":"/hello.txt"`) {
 		t.Fatalf("recursive list = %q, want /hello.txt entry", body)
+	}
+}
+
+func TestStreamManifestBatches(t *testing.T) {
+	body := bytes.Repeat([]byte("stream"), 400000)
+	const blockSize = minManifestBlockSize
+	want, err := blake3BlockHashes(bytes.NewReader(body), int64(len(body)), blockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reader := range []io.Reader{bytes.NewReader(body), bytes.NewBuffer(body)} {
+		var got []blake3ManifestBlockRecord
+		batches := 0
+		err := streamManifestBlocks(context.Background(), reader, int64(len(body)), blockSize, func(batch []blake3ManifestBlockRecord) error {
+			batches++
+			got = append(got, batch...)
+			return nil
+		})
+		if err != nil || batches < 2 || len(got) != len(want) {
+			t.Fatalf("batches=%d blocks=%d err=%v", batches, len(got), err)
+		}
+		for i, block := range got {
+			if block != want[i] {
+				t.Fatalf("block %d mismatch", i)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	err = streamManifestBlocks(ctx, bytes.NewReader(body), int64(len(body)), blockSize, func([]blake3ManifestBlockRecord) error {
+		calls++
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }
